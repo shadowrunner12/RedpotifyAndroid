@@ -11,12 +11,16 @@ import io.redpotify.app.core.network.NetworkFactory
 import io.redpotify.app.core.network.NetworkMonitor
 import io.redpotify.app.core.security.EncryptedSessionStore
 import io.redpotify.app.data.local.RedpotifyDatabase
+import io.redpotify.app.data.lyrics.LrclibClient
 import io.redpotify.app.data.preferences.SettingsRepository
 import io.redpotify.app.data.repository.RedpotifyRepository
+import io.redpotify.app.data.sponsorblock.SponsorBlockClient
 import io.redpotify.app.data.spotify.SpotifyApiClient
 import io.redpotify.app.data.spotify.SpotifyAuthClient
 import io.redpotify.app.data.updater.DailyUpdateWorker
 import io.redpotify.app.data.updater.UpdateChecker
+import io.redpotify.app.data.youtube.YouTubeAudioExtractor
+import io.redpotify.app.player.PlayerController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -50,6 +54,21 @@ class AppContainer(context: Context) {
         db = database,
         settingsRepository = settingsRepository
     )
+    val audioExtractor = YouTubeAudioExtractor(audioClientProvider = { networkFactory.audioClient() })
+    val lrclibClient = LrclibClient(clientProvider = { networkFactory.spotifyClient() })
+    val sponsorBlockClient = SponsorBlockClient(clientProvider = { networkFactory.audioClient() })
+    val playerController: PlayerController by lazy {
+        PlayerController(
+            context = appContext,
+            networkFactory = networkFactory,
+            networkMonitor = networkMonitor,
+            settingsRepository = settingsRepository,
+            repository = repository,
+            extractor = audioExtractor,
+            lrclibClient = lrclibClient,
+            sponsorBlockClient = sponsorBlockClient
+        )
+    }
     val updateChecker = UpdateChecker(okHttpClientProvider = { networkFactory.spotifyClient() })
 
     init {
