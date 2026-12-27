@@ -10,7 +10,11 @@ import io.redpotify.app.core.network.NetworkDiagnostics
 import io.redpotify.app.core.network.NetworkFactory
 import io.redpotify.app.core.network.NetworkMonitor
 import io.redpotify.app.core.security.EncryptedSessionStore
+import io.redpotify.app.data.local.RedpotifyDatabase
 import io.redpotify.app.data.preferences.SettingsRepository
+import io.redpotify.app.data.repository.RedpotifyRepository
+import io.redpotify.app.data.spotify.SpotifyApiClient
+import io.redpotify.app.data.spotify.SpotifyAuthClient
 import io.redpotify.app.data.updater.DailyUpdateWorker
 import io.redpotify.app.data.updater.UpdateChecker
 import kotlinx.coroutines.CoroutineScope
@@ -30,6 +34,22 @@ class AppContainer(context: Context) {
     val networkDiagnostics = NetworkDiagnostics(networkFactory, networkMonitor)
     val spotifyConfigRegistry = SpotifyConfigRegistry()
     val sessionStore = EncryptedSessionStore(appContext)
+    val database = RedpotifyDatabase.create(appContext)
+    val spotifyAuthClient = SpotifyAuthClient(
+        clientProvider = { networkFactory.spotifyClient() },
+        configRegistry = spotifyConfigRegistry
+    )
+    val spotifyApiClient = SpotifyApiClient(
+        clientProvider = { networkFactory.spotifyClient() },
+        configRegistry = spotifyConfigRegistry
+    )
+    val repository = RedpotifyRepository(
+        sessionStore = sessionStore,
+        authClient = spotifyAuthClient,
+        apiClient = spotifyApiClient,
+        db = database,
+        settingsRepository = settingsRepository
+    )
     val updateChecker = UpdateChecker(okHttpClientProvider = { networkFactory.spotifyClient() })
 
     init {

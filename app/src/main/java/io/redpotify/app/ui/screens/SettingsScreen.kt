@@ -100,6 +100,43 @@ fun SettingsScreen(
                 .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            // Spotify Account & Sign-Out (wipes Keystore + WebView cookies)
+            item {
+                val activeSession by container.repository.sessionFlow.collectAsState()
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                ) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Spotify Account", style = MaterialTheme.typography.titleMedium)
+                        if (activeSession != null) {
+                            Text(
+                                "Signed in as ${activeSession?.displayName ?: activeSession?.userId ?: "Spotify User"}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        container.repository.signOut()
+                                        Toast.makeText(context, "Signed out and wiped session", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(stringResource(R.string.sign_out))
+                            }
+                        } else {
+                            Text(
+                                "Not signed in. Sign in from Home or Library.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+
             // In-App Updates (Core in first release)
             item {
                 Card(
