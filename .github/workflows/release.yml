@@ -102,10 +102,12 @@ jobs:
 
           for APK in "$ARM64_DST" "$UNI_DST"; do
             echo "Verifying signature for $APK ..."
-            ACTUAL_SHA=$("$APKSIGNER" verify --print-certs "$APK" | awk '/Signer #1 certificate SHA-256 digest:/ {print tolower($NF); exit}')
+            CERT_OUT=$("$APKSIGNER" verify --print-certs "$APK")
+            echo "$CERT_OUT"
+            ACTUAL_SHA=$(printf '%s\n' "$CERT_OUT" | awk '/SHA-256 digest:/ {print tolower($NF); exit}')
             echo "  Actual SHA-256: $ACTUAL_SHA"
             echo "  Pinned SHA-256: $PINNED_SHA"
-            if [ "$ACTUAL_SHA" != "$PINNED_SHA" ]; then
+            if [ -z "$ACTUAL_SHA" ] || [ "$ACTUAL_SHA" != "$PINNED_SHA" ]; then
               echo "::error::Certificate SHA-256 mismatch for $APK! Refusing to publish."
               exit 1
             fi
