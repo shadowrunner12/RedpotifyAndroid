@@ -2,6 +2,9 @@
 
 All notable changes to Redpotify for Android are documented here.
 
+## [1.0.0] - 2026-12-27
+- Full v1.0.0 release: Spotify web-session login, blended Home feed, library & synced writes, track matching & Media3 playback, LRCLIB synced lyrics, SponsorBlock, offline WorkManager downloads, Glance widget, Android Auto, listening stats, playlist export/import, Iran/VPN DNS & split proxy, diagnostics, and SHA-256 verified in-app updates.
+
 ## [0.1.1] - 2026-12-27
 - Milestone 2: Spotify WebView/sp_dc login, Room DB, library, search, and detail screens; fix apksigner digest parsing in release workflow.
 
