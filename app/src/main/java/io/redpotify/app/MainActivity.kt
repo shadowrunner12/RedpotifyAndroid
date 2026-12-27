@@ -7,6 +7,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
@@ -15,24 +17,22 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Person
-import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -45,11 +45,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import io.redpotify.app.data.updater.DailyUpdateWorker
@@ -60,12 +62,16 @@ import io.redpotify.app.domain.model.SpotifyPlaylist
 import io.redpotify.app.domain.model.SpotifyTrack
 import io.redpotify.app.ui.components.FullPlayerOverlay
 import io.redpotify.app.ui.components.MiniPlayerBar
+import io.redpotify.app.ui.components.RedpotifyBottomBar
 import io.redpotify.app.ui.components.TrackContextSheetContent
 import io.redpotify.app.ui.components.WrongSongPickerSheet
 import io.redpotify.app.ui.screens.AlbumDetailScreen
 import io.redpotify.app.ui.screens.ArtistDetailScreen
 import io.redpotify.app.ui.screens.DiagnosticsScreen
+import io.redpotify.app.ui.screens.DiscoverGenre
+import io.redpotify.app.ui.screens.DiscoverScreen
 import io.redpotify.app.ui.screens.DownloadsScreen
+import io.redpotify.app.ui.screens.GenreDetailScreen
 import io.redpotify.app.ui.screens.HomeScreen
 import io.redpotify.app.ui.screens.LibraryScreen
 import io.redpotify.app.ui.screens.LoginScreen
@@ -73,6 +79,7 @@ import io.redpotify.app.ui.screens.PlaylistDetailScreen
 import io.redpotify.app.ui.screens.SearchScreen
 import io.redpotify.app.ui.screens.SettingsScreen
 import io.redpotify.app.ui.screens.StatsAndTransferScreen
+import io.redpotify.app.ui.screens.YouTubeLoginScreen
 import io.redpotify.app.ui.theme.RedpotifyTheme
 import kotlinx.coroutines.launch
 
@@ -103,9 +110,11 @@ private sealed interface DetailRoute {
     data object Settings : DetailRoute
     data object Diagnostics : DetailRoute
     data object Login : DetailRoute
+    data object YouTubeLogin : DetailRoute
     data object LikedSongs : DetailRoute
     data object Downloads : DetailRoute
     data object Stats : DetailRoute
+    data class Genre(val genre: DiscoverGenre) : DetailRoute
     data class Playlist(val playlist: SpotifyPlaylist) : DetailRoute
     data class Album(val album: SpotifyAlbum) : DetailRoute
     data class Artist(val artist: SpotifyArtist) : DetailRoute
@@ -126,16 +135,24 @@ fun RedpotifyRootShell(
     var route by remember {
         mutableStateOf<DetailRoute>(if (initialOpenSettings) DetailRoute.Settings else DetailRoute.None)
     }
+    var previousRouteBeforeYtLogin by remember { mutableStateOf<DetailRoute>(DetailRoute.None) }
     var contextTrack by remember { mutableStateOf<SpotifyTrack?>(null) }
     var wrongSongTrack by remember { mutableStateOf<SpotifyTrack?>(null) }
     var cachedUserPlaylists by remember { mutableStateOf<List<SpotifyPlaylist>>(emptyList()) }
 
     LaunchedEffect(session?.accessToken) {
-        cachedUserPlaylists = if (session != null) {
-            container.repository.fetchUserPlaylists().getOrDefault(emptyList())
+        if (session != null) {
+            val local = container.repository.loadCachedPlaylists()
+            if (local.isNotEmpty()) cachedUserPlaylists = local
+            container.repository.fetchUserPlaylists().onSuccess { cachedUserPlaylists = it }
         } else {
-            emptyList()
+            cachedUserPlaylists = emptyList()
         }
+    }
+
+    val openYouTubeLogin: () -> Unit = {
+        previousRouteBeforeYtLogin = if (route == DetailRoute.YouTubeLogin) DetailRoute.None else route
+        route = DetailRoute.YouTubeLogin
     }
 
     val playTracks: (List<SpotifyTrack>, Int, Boolean) -> Unit = { list, idx, shuffle ->
@@ -154,9 +171,13 @@ fun RedpotifyRootShell(
         when {
             playerState.isFullPlayerOpen -> container.playerController.setFullPlayerOpen(false)
             route == DetailRoute.Diagnostics -> route = DetailRoute.Settings
+            route == DetailRoute.YouTubeLogin -> route = previousRouteBeforeYtLogin
             else -> route = DetailRoute.None
         }
     }
+
+    val isAuthScreen = route == DetailRoute.Login || route == DetailRoute.YouTubeLogin
+    val showMiniPlayer = playerState.currentTrack != null && !playerState.isFullPlayerOpen && !isAuthScreen
 
     Box(Modifier.fillMaxSize()) {
         when (val current = route) {
@@ -164,7 +185,9 @@ fun RedpotifyRootShell(
                 SettingsScreen(
                     container = container,
                     onBack = { route = DetailRoute.None },
-                    onOpenDiagnostics = { route = DetailRoute.Diagnostics }
+                    onOpenDiagnostics = { route = DetailRoute.Diagnostics },
+                    onOpenSpotifyLogin = { route = DetailRoute.Login },
+                    onOpenYouTubeLogin = openYouTubeLogin
                 )
             }
             DetailRoute.Diagnostics -> {
@@ -180,6 +203,19 @@ fun RedpotifyRootShell(
                     onBack = { route = DetailRoute.None }
                 )
             }
+            DetailRoute.YouTubeLogin -> {
+                YouTubeLoginScreen(
+                    container = container,
+                    onSignedIn = {
+                        Toast.makeText(context, "YouTube signed in! Retrying playback…", Toast.LENGTH_SHORT).show()
+                        route = previousRouteBeforeYtLogin
+                        if (playerState.currentTrack != null) {
+                            container.playerController.retryCurrent(forceRefreshStream = true)
+                        }
+                    },
+                    onBack = { route = previousRouteBeforeYtLogin }
+                )
+            }
             DetailRoute.Downloads -> {
                 DownloadsScreen(
                     container = container,
@@ -192,6 +228,18 @@ fun RedpotifyRootShell(
                     container = container,
                     onBack = { route = DetailRoute.None },
                     onPlayTrack = playSingleFromList
+                )
+            }
+            is DetailRoute.Genre -> {
+                GenreDetailScreen(
+                    container = container,
+                    genre = current.genre,
+                    onBack = { route = DetailRoute.None },
+                    onPlayTracks = playTracks,
+                    onOpenPlaylist = { route = DetailRoute.Playlist(it) },
+                    onOpenAlbum = { route = DetailRoute.Album(it) },
+                    onOpenArtist = { route = DetailRoute.Artist(it) },
+                    onTrackMore = { contextTrack = it }
                 )
             }
             DetailRoute.LikedSongs -> {
@@ -236,6 +284,10 @@ fun RedpotifyRootShell(
                 Scaffold(
                     topBar = {
                         TopAppBar(
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = Color.Transparent,
+                                scrolledContainerColor = MaterialTheme.colorScheme.background.copy(alpha = 0.96f)
+                            ),
                             title = {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -248,7 +300,8 @@ fun RedpotifyRootShell(
                                     )
                                     Text(
                                         text = stringResource(R.string.app_name),
-                                        style = MaterialTheme.typography.titleLarge
+                                        style = MaterialTheme.typography.titleLarge,
+                                        fontWeight = FontWeight.Bold
                                     )
                                 }
                             },
@@ -269,45 +322,12 @@ fun RedpotifyRootShell(
                                 }
                             }
                         )
-                    },
-                    bottomBar = {
-                        Column {
-                            if (playerState.currentTrack != null) {
-                                MiniPlayerBar(
-                                    controller = container.playerController,
-                                    onOpenFullPlayer = { container.playerController.setFullPlayerOpen(true) }
-                                )
-                            }
-                            NavigationBar {
-                                NavigationBarItem(
-                                    selected = selectedTab == 0,
-                                    onClick = { selectedTab = 0 },
-                                    icon = { Icon(Icons.Rounded.Home, contentDescription = null) },
-                                    label = { Text(stringResource(R.string.nav_home)) },
-                                    modifier = Modifier.semantics { testTag = "tab_home" }
-                                )
-                                NavigationBarItem(
-                                    selected = selectedTab == 1,
-                                    onClick = { selectedTab = 1 },
-                                    icon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                                    label = { Text(stringResource(R.string.nav_search)) },
-                                    modifier = Modifier.semantics { testTag = "tab_search" }
-                                )
-                                NavigationBarItem(
-                                    selected = selectedTab == 2,
-                                    onClick = { selectedTab = 2 },
-                                    icon = { Icon(Icons.Rounded.LibraryMusic, contentDescription = null) },
-                                    label = { Text(stringResource(R.string.nav_library)) },
-                                    modifier = Modifier.semantics { testTag = "tab_library" }
-                                )
-                            }
-                        }
                     }
                 ) { innerPadding ->
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(innerPadding)
+                            .padding(top = innerPadding.calculateTopPadding())
                     ) {
                         when (selectedTab) {
                             0 -> HomeScreen(
@@ -319,9 +339,15 @@ fun RedpotifyRootShell(
                                 onOpenAlbum = { route = DetailRoute.Album(it) },
                                 onOpenArtist = { route = DetailRoute.Artist(it) }
                             )
-                            1 -> SearchScreen(
+                            1 -> DiscoverScreen(
                                 container = container,
                                 onOpenLogin = { route = DetailRoute.Login },
+                                onOpenGenre = { route = DetailRoute.Genre(it) }
+                            )
+                            2 -> SearchScreen(
+                                container = container,
+                                onOpenLogin = { route = DetailRoute.Login },
+                                onOpenGenre = { route = DetailRoute.Genre(it) },
                                 onPlayTrack = playSingleFromList,
                                 onOpenPlaylist = { route = DetailRoute.Playlist(it) },
                                 onOpenAlbum = { route = DetailRoute.Album(it) },
@@ -344,7 +370,38 @@ fun RedpotifyRootShell(
             }
         }
 
-        // Full-Screen Player Overlay
+        // Persistent Bottom Dock: MiniPlayer stays visible on EVERY detail screen (playlists, albums, artists, genres)
+        // and stacks cleanly above our modern gradient RedpotifyBottomBar on the 4 main tabs!
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+        ) {
+            AnimatedVisibility(
+                visible = showMiniPlayer,
+                enter = fadeIn() + slideInVertically(initialOffsetY = { it / 2 }),
+                exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 2 })
+            ) {
+                MiniPlayerBar(
+                    container = container,
+                    onOpenFullPlayer = { container.playerController.setFullPlayerOpen(true) },
+                    onOpenYouTubeLogin = openYouTubeLogin,
+                    modifier = if (route != DetailRoute.None) {
+                        Modifier.navigationBarsPadding().padding(bottom = 4.dp)
+                    } else {
+                        Modifier
+                    }
+                )
+            }
+            if (route == DetailRoute.None && !playerState.isFullPlayerOpen) {
+                RedpotifyBottomBar(
+                    selectedTab = selectedTab,
+                    onSelectTab = { selectedTab = it }
+                )
+            }
+        }
+
+        // 100% Solid Opaque Full-Screen Player Overlay
         AnimatedVisibility(
             visible = playerState.isFullPlayerOpen && playerState.currentTrack != null,
             enter = slideInVertically(initialOffsetY = { it }),
@@ -354,7 +411,8 @@ fun RedpotifyRootShell(
                 container = container,
                 onClose = { container.playerController.setFullPlayerOpen(false) },
                 onOpenAddToPlaylist = { contextTrack = it },
-                onDownloadTrack = enqueueDownload
+                onDownloadTrack = enqueueDownload,
+                onOpenYouTubeLogin = openYouTubeLogin
             )
         }
 

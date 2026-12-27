@@ -172,6 +172,33 @@ object YouTubePlaybackHttp {
             .build()
     }
 
+    /**
+     * Probes a candidate stream URL with a short timeout using a clean Range request,
+     * verifying HTTP 2xx, non-UMP/non-HTML Content-Type, and at least 1 readable media byte.
+     */
+    fun probeStream(base: OkHttpClient, url: String, userAgent: String): Int {
+        registerStreamUserAgent(url, userAgent)
+        val probeClient = buildClient(base, rangeParameterEnabled = false, rnParameterEnabled = false)
+            .newBuilder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.SECONDS)
+            .build()
+        val req = Request.Builder()
+            .url(url)
+            .header("Range", "bytes=0-1023")
+            .build()
+        return probeClient.newCall(req).execute().use { resp ->
+            if (resp.code !in 200..299) return@use resp.code
+            val ct = resp.header("Content-Type")?.lowercase().orEmpty()
+            if (ct.contains("vnd.yt-ump") || ct.startsWith("text/html") || ct.startsWith("text/plain")) {
+                return@use 415
+            }
+            val hasBytes = runCatching { resp.body?.source()?.request(1) == true }.getOrDefault(false)
+            if (hasBytes) resp.code else 403
+        }
+    }
+
     @OptIn(UnstableApi::class)
     fun createAudioMediaSource(
         option: AudioStreamOption,

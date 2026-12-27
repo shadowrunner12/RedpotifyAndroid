@@ -21,6 +21,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -42,7 +43,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.redpotify.app.AppContainer
 import io.redpotify.app.R
@@ -54,15 +58,14 @@ import io.redpotify.app.domain.model.SpotifyPlaylist
 import io.redpotify.app.domain.model.SpotifyTrack
 import io.redpotify.app.ui.components.CoverArt
 import io.redpotify.app.ui.components.MediaShelfCard
-import io.redpotify.app.ui.components.SkeletonListPlaceholder
+import io.redpotify.app.ui.components.SkeletonShelfPlaceholder
 import io.redpotify.app.ui.components.StateMessageCard
 import io.redpotify.app.ui.theme.BidiText
 import io.redpotify.app.ui.theme.RedpotifyCrimson
 import kotlinx.coroutines.launch
 import java.time.LocalTime
-import java.util.Locale
 
-private val HOME_FILTERS = listOf("all", "music", "mixes", "albums", "artists", "radio")
+private val HOME_FILTERS = listOf("all", "music", "mixes", "playlists", "albums", "artists", "radio")
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -78,8 +81,10 @@ fun HomeScreen(
     val scope = rememberCoroutineScope()
     val session by container.repository.sessionFlow.collectAsState()
     val localRecent by container.repository.recentHistoryFlow.collectAsState(initial = emptyList())
+    val isFa = LocalLocale.current.language == "fa"
 
     var sections by remember { mutableStateOf<List<HomeSection>>(emptyList()) }
+    var cachedPlaylists by remember { mutableStateOf<List<SpotifyPlaylist>>(emptyList()) }
     var selectedCategory by rememberSaveable { mutableStateOf("all") }
     var loading by remember { mutableStateOf(false) }
     var refreshing by remember { mutableStateOf(false) }
@@ -106,12 +111,19 @@ fun HomeScreen(
 
     // Instant offline start from Room cache, then live refresh in background
     LaunchedEffect(session?.accessToken) {
-        val cached = container.repository.loadCachedHome()
-        if (cached.isNotEmpty() && sections.isEmpty()) {
-            sections = cached
+        val cachedHome = container.repository.loadCachedHome()
+        if (cachedHome.isNotEmpty() && sections.isEmpty()) {
+            sections = cachedHome
+        }
+        val cachedPls = container.repository.loadCachedPlaylists()
+        if (cachedPls.isNotEmpty()) {
+            cachedPlaylists = cachedPls
         }
         if (session != null) {
             refresh(isPull = false)
+            if (cachedPls.isEmpty()) {
+                container.repository.fetchUserPlaylists().onSuccess { cachedPlaylists = it }
+            }
         }
     }
 
@@ -121,9 +133,8 @@ fun HomeScreen(
             .ifEmpty { sections }
     }
 
-    val greeting = remember {
+    val greeting = remember(isFa) {
         val hour = LocalTime.now().hour
-        val isFa = Locale.getDefault().language == "fa"
         when {
             hour in 5..11 -> if (isFa) "صبح بخیر" else "Good morning"
             hour in 12..17 -> if (isFa) "عصر بخیر" else "Good afternoon"
@@ -134,8 +145,12 @@ fun HomeScreen(
     if (session == null && sections.isEmpty()) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             StateMessageCard(
-                title = "Welcome to Redpotify",
-                subtitle = "Sign in with your Spotify account (no Premium needed) to load your real Home feed, Daily Mixes, playlists, and Liked Songs.",
+                title = if (isFa) "خوش آمدید به ردپاتیفای" else "Welcome to Redpotify",
+                subtitle = if (isFa) {
+                    "با حساب اسپاتیفای خود (بدون نیاز به پرمیوم) وارد شوید تا صفحه خانه، میکس‌ها و پلی‌لیست‌های شما بارگذاری شود."
+                } else {
+                    "Sign in with your Spotify account (no Premium needed) to load your real Home feed, Daily Mixes, playlists, and Liked Songs."
+                },
                 actionLabel = stringResource(R.string.sign_in),
                 onAction = onOpenLogin
             )
@@ -143,22 +158,28 @@ fun HomeScreen(
         return
     }
 
+    val bg = MaterialTheme.colorScheme.background
+    val ambientTop = lerp(bg, RedpotifyCrimson, 0.14f)
+
     PullToRefreshBox(
         isRefreshing = refreshing,
         onRefresh = { refresh(isPull = true) },
         modifier = Modifier.fillMaxSize()
     ) {
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = 124.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Brush.verticalGradient(0.0f to ambientTop, 0.24f to bg, 1.0f to bg)),
+            contentPadding = PaddingValues(bottom = 152.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp)
         ) {
-            // Greeting + Filter Chips
+            // Greeting + Spotify-style Pill Filter Chips
             item {
                 Column(Modifier.fillMaxWidth()) {
                     Text(
                         text = session?.displayName?.let { "$greeting, $it" } ?: greeting,
-                        style = MaterialTheme.typography.headlineSmall,
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.Bold,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
                     )
                     LazyRow(
@@ -166,50 +187,79 @@ fun HomeScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         items(HOME_FILTERS) { cat ->
+                            val label = if (isFa) {
+                                when (cat) {
+                                    "all" -> "همه"
+                                    "music" -> "موسیقی"
+                                    "mixes" -> "میکس‌ها"
+                                    "playlists" -> "پلی‌لیست‌ها"
+                                    "albums" -> "آلبوم‌ها"
+                                    "artists" -> "هنرمندان"
+                                    "radio" -> "رادیو"
+                                    else -> cat
+                                }
+                            } else {
+                                cat.replaceFirstChar { it.uppercase() }
+                            }
                             FilterChip(
                                 selected = selectedCategory == cat,
                                 onClick = { selectedCategory = cat },
-                                label = { Text(cat.replaceFirstChar { it.uppercase() }) }
+                                label = { Text(label, fontWeight = FontWeight.Medium) },
+                                shape = RoundedCornerShape(50),
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = RedpotifyCrimson,
+                                    selectedLabelColor = Color.White
+                                )
                             )
                         }
                     }
                 }
             }
 
-            // Quick-access 2-column grid (Liked Songs + local recent plays)
+            // Iconic Spotify 2-column Quick-Access Grid (Liked Songs + recent playlists + recent plays, up to 6 tiles)
             item {
-                val quickItems = buildList {
+                val quickTiles = buildList<QuickAccessTile> {
                     if (session != null) {
-                        add(Triple("liked", stringResource(R.string.liked_songs), null as String?))
+                        add(QuickAccessTile("liked", stringResource(R.string.liked_songs), null, QuickTileType.LIKED))
                     }
-                    localRecent.take(5).forEach { t ->
-                        add(Triple("track:${t.id}", t.name, t.coverUrl))
+                    cachedPlaylists.take(3).forEach { pl ->
+                        add(QuickAccessTile("pl:${pl.id}", pl.name, pl.coverUrl, QuickTileType.PLAYLIST, playlist = pl))
                     }
-                }
-                if (quickItems.isNotEmpty()) {
+                    localRecent.forEach { t ->
+                        if (size < 6) {
+                            add(QuickAccessTile("tr:${t.id}", t.name, t.coverUrl, QuickTileType.TRACK, track = t))
+                        }
+                    }
+                    cachedPlaylists.drop(3).forEach { pl ->
+                        if (size < 6) {
+                            add(QuickAccessTile("pl:${pl.id}", pl.name, pl.coverUrl, QuickTileType.PLAYLIST, playlist = pl))
+                        }
+                    }
+                }.take(6)
+
+                if (quickTiles.isNotEmpty()) {
                     Column(
                         modifier = Modifier.padding(horizontal = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        quickItems.chunked(2).forEach { row ->
+                        quickTiles.chunked(2).forEach { row ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                row.forEach { (key, title, cover) ->
+                                row.forEach { tile ->
                                     Surface(
-                                        shape = RoundedCornerShape(10.dp),
+                                        shape = RoundedCornerShape(6.dp),
                                         color = MaterialTheme.colorScheme.surfaceVariant,
                                         modifier = Modifier
                                             .weight(1f)
                                             .height(54.dp)
-                                            .clip(RoundedCornerShape(10.dp))
+                                            .clip(RoundedCornerShape(6.dp))
                                             .clickable {
-                                                if (key == "liked") {
-                                                    onOpenLikedSongs()
-                                                } else {
-                                                    val id = key.removePrefix("track:")
-                                                    localRecent.firstOrNull { it.id == id }?.let(onPlayTrack)
+                                                when (tile.type) {
+                                                    QuickTileType.LIKED -> onOpenLikedSongs()
+                                                    QuickTileType.PLAYLIST -> tile.playlist?.let(onOpenPlaylist)
+                                                    QuickTileType.TRACK -> tile.track?.let(onPlayTrack)
                                                 }
                                             }
                                     ) {
@@ -218,7 +268,7 @@ fun HomeScreen(
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                             modifier = Modifier.padding(end = 8.dp)
                                         ) {
-                                            if (key == "liked") {
+                                            if (tile.type == QuickTileType.LIKED) {
                                                 Box(
                                                     modifier = Modifier
                                                         .size(54.dp)
@@ -230,11 +280,11 @@ fun HomeScreen(
                                                     Icon(Icons.Rounded.Favorite, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
                                                 }
                                             } else {
-                                                CoverArt(url = cover, contentDescription = title, size = 54.dp)
+                                                CoverArt(url = tile.coverUrl, contentDescription = tile.title, size = 54.dp, cornerRadius = 0.dp)
                                             }
                                             BidiText(
-                                                text = title,
-                                                style = MaterialTheme.typography.labelLarge,
+                                                text = tile.title,
+                                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                                                 maxLines = 2,
                                                 modifier = Modifier.weight(1f)
                                             )
@@ -248,7 +298,7 @@ fun HomeScreen(
                 }
             }
 
-            // Offline / Refresh Error Banner (non-blocking if cached shelves exist)
+            // Non-blocking refresh error banner
             errorMsg?.let { err ->
                 item {
                     Surface(
@@ -276,21 +326,22 @@ fun HomeScreen(
             }
 
             if (loading && filteredSections.isEmpty()) {
-                item { SkeletonListPlaceholder(rows = 6) }
+                item { SkeletonShelfPlaceholder(shelves = 3) }
             } else {
                 items(filteredSections, key = { it.title }) { section ->
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Column(Modifier.padding(horizontal = 16.dp)) {
                             section.eyebrow?.let { eye ->
                                 Text(
-                                    text = eye,
+                                    text = eye.uppercase(),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                             Text(
                                 text = section.title,
-                                style = MaterialTheme.typography.titleLarge
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold
                             )
                         }
                         LazyRow(
@@ -318,6 +369,17 @@ fun HomeScreen(
         }
     }
 }
+
+private enum class QuickTileType { LIKED, PLAYLIST, TRACK }
+
+private data class QuickAccessTile(
+    val key: String,
+    val title: String,
+    val coverUrl: String?,
+    val type: QuickTileType,
+    val playlist: SpotifyPlaylist? = null,
+    val track: SpotifyTrack? = null
+)
 
 private fun handleHomeCardClick(
     card: HomeCard,

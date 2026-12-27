@@ -2,12 +2,17 @@
 <resources>
     <string name="app_name">ردپاتیفای</string>
     <string name="nav_home">خانه</string>
+    <string name="nav_discover">کشف</string>
     <string name="nav_search">جستجو</string>
     <string name="nav_library">کتابخانه</string>
     <string name="settings_title">تنظیمات</string>
     <string name="diagnostics_title">عیب‌یابی شبکه</string>
     <string name="sign_in">ورود به حساب</string>
     <string name="sign_out">خروج از حساب</string>
+    <string name="youtube_signin_title">ورود به یوتیوب</string>
+    <string name="youtube_signin_cta">ورود به یوتیوب / کوکی</string>
+    <string name="webview_login">ورود با مرورگر</string>
+    <string name="paste_cookies_manual">وارد کردن کوکی</string>
     <string name="check_updates">بررسی بروزرسانی</string>
     <string name="update_available">نسخه جدید در دسترس است</string>
     <string name="up_to_date">برنامه به‌روز است</string>

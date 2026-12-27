@@ -4,6 +4,8 @@ import io.redpotify.app.core.security.EncryptedSessionStore
 import io.redpotify.app.data.local.ArtistStatRow
 import io.redpotify.app.data.local.CachedHomeEntity
 import io.redpotify.app.data.local.CachedLyricsEntity
+import io.redpotify.app.data.local.CachedPlaylistEntity
+import io.redpotify.app.data.local.CachedTrackCollectionEntity
 import io.redpotify.app.data.local.CachedTrackEntity
 import io.redpotify.app.data.local.OfflineDownloadEntity
 import io.redpotify.app.data.local.PlayHistoryEntity
@@ -80,7 +82,11 @@ class RedpotifyRepository(
 
     suspend fun signOut() {
         sessionStore.signOutAndWipe()
-        db.homeCacheDao().clear()
+        withContext(Dispatchers.IO) {
+            db.homeCacheDao().clear()
+            db.playlistCacheDao().clearAll()
+            db.trackCollectionCacheDao().clearAll()
+        }
     }
 
     suspend fun requireValidSession(): Result<SpotifySession> = tokenRefreshMutex.withLock {
@@ -104,10 +110,56 @@ class RedpotifyRepository(
         Result.success(merged)
     }
 
+    // ---------- Instant Room Cache Readers (0ms stale-while-revalidate) ----------
+
     suspend fun loadCachedHome(): List<HomeSection> = withContext(Dispatchers.IO) {
         val row = db.homeCacheDao().get() ?: return@withContext emptyList()
         runCatching { json.decodeFromString<List<HomeSection>>(row.payloadJson) }.getOrDefault(emptyList())
     }
+
+    suspend fun loadCachedPlaylists(): List<SpotifyPlaylist> = withContext(Dispatchers.IO) {
+        db.playlistCacheDao().getAll().map { it.toDomain() }
+    }
+
+    suspend fun loadCachedLikedSongs(): List<SpotifyTrack> = loadCachedTracks("__liked__")
+
+    suspend fun loadCachedPlaylistTracks(playlistId: String): List<SpotifyTrack> =
+        loadCachedTracks("playlist:$playlistId")
+
+    suspend fun loadCachedAlbumTracks(albumId: String): List<SpotifyTrack> =
+        loadCachedTracks("album:$albumId")
+
+    suspend fun loadCachedGenreCatalog(genreId: String): SearchCatalogResults? = withContext(Dispatchers.IO) {
+        val row = db.trackCollectionCacheDao().get("genre:$genreId") ?: return@withContext null
+        runCatching { json.decodeFromString<SearchCatalogResults>(row.payloadJson) }.getOrNull()
+    }
+
+    suspend fun saveCachedGenreCatalog(genreId: String, results: SearchCatalogResults) = withContext(Dispatchers.IO) {
+        db.trackCollectionCacheDao().upsert(
+            CachedTrackCollectionEntity(
+                collectionKey = "genre:$genreId",
+                payloadJson = json.encodeToString(results),
+                updatedAtMs = System.currentTimeMillis()
+            )
+        )
+    }
+
+    private suspend fun loadCachedTracks(key: String): List<SpotifyTrack> = withContext(Dispatchers.IO) {
+        val row = db.trackCollectionCacheDao().get(key) ?: return@withContext emptyList()
+        runCatching { json.decodeFromString<List<SpotifyTrack>>(row.payloadJson) }.getOrDefault(emptyList())
+    }
+
+    private suspend fun saveCachedTracks(key: String, tracks: List<SpotifyTrack>) = withContext(Dispatchers.IO) {
+        db.trackCollectionCacheDao().upsert(
+            CachedTrackCollectionEntity(
+                collectionKey = key,
+                payloadJson = json.encodeToString(tracks),
+                updatedAtMs = System.currentTimeMillis()
+            )
+        )
+    }
+
+    // ---------- Network Fetchers with Write-Through Caching ----------
 
     suspend fun refreshHomeFeed(rotationSeed: Int = 0): Result<List<HomeSection>> {
         val session = requireValidSession().getOrElse { return Result.failure(it) }
@@ -145,13 +197,21 @@ class RedpotifyRepository(
 
     suspend fun fetchUserPlaylists(): Result<List<SpotifyPlaylist>> {
         val session = requireValidSession().getOrElse { return Result.failure(it) }
-        return apiClient.fetchUserPlaylists(session.accessToken, session.userId)
+        return apiClient.fetchUserPlaylists(session.accessToken, session.userId).onSuccess { list ->
+            withContext(Dispatchers.IO) {
+                val now = System.currentTimeMillis()
+                db.playlistCacheDao().replaceAll(
+                    list.mapIndexed { idx, p -> p.toEntity(sortOrder = idx, now = now) }
+                )
+            }
+        }
     }
 
     suspend fun fetchLikedSongs(offset: Int = 0, limit: Int = 50): Result<List<SpotifyTrack>> {
         val session = requireValidSession().getOrElse { return Result.failure(it) }
         return apiClient.fetchLikedSongs(session.accessToken, offset, limit).onSuccess { tracks ->
             cacheTracks(tracks)
+            if (offset == 0) saveCachedTracks("__liked__", tracks)
         }
     }
 
@@ -159,6 +219,7 @@ class RedpotifyRepository(
         val session = requireValidSession().getOrElse { return Result.failure(it) }
         return apiClient.fetchPlaylistTracks(session.accessToken, playlistId).onSuccess { tracks ->
             cacheTracks(tracks)
+            saveCachedTracks("playlist:$playlistId", tracks)
         }
     }
 
@@ -170,7 +231,10 @@ class RedpotifyRepository(
     ): Result<List<SpotifyTrack>> {
         val session = requireValidSession().getOrElse { return Result.failure(it) }
         return apiClient.fetchAlbumTracks(session.accessToken, albumId, albumTitle, artistHint, coverUrl)
-            .onSuccess { cacheTracks(it) }
+            .onSuccess { tracks ->
+                cacheTracks(tracks)
+                saveCachedTracks("album:$albumId", tracks)
+            }
     }
 
     suspend fun fetchArtistOverview(artistId: String, artistNameHint: String = ""): Result<ArtistOverview> {
@@ -197,6 +261,15 @@ class RedpotifyRepository(
                 } else {
                     db.trackDao().upsertAll(listOf(track.copy(isLiked = like).toEntity()))
                 }
+                val cachedLiked = loadCachedLikedSongs()
+                if (cachedLiked.isNotEmpty()) {
+                    val updated = if (like) {
+                        listOf(track.copy(isLiked = true)) + cachedLiked.filterNot { it.id == track.id }
+                    } else {
+                        cachedLiked.filterNot { it.id == track.id }
+                    }
+                    saveCachedTracks("__liked__", updated)
+                }
             }
         }
         return res
@@ -206,23 +279,48 @@ class RedpotifyRepository(
         val session = requireValidSession().getOrElse { return Result.failure(it) }
         val userId = session.userId ?: apiClient.fetchProfile(session.accessToken).getOrNull()?.userId
             ?: return Result.failure(IllegalStateException("Could not determine Spotify user ID."))
-        return apiClient.createPlaylist(session.accessToken, userId, name, description, isPublic)
+        return apiClient.createPlaylist(session.accessToken, userId, name, description, isPublic).onSuccess { created ->
+            withContext(Dispatchers.IO) {
+                val existing = db.playlistCacheDao().getAll().map { it.toDomain() }
+                val merged = listOf(created) + existing.filterNot { it.id == created.id }
+                val now = System.currentTimeMillis()
+                db.playlistCacheDao().replaceAll(merged.mapIndexed { i, p -> p.toEntity(i, now) })
+            }
+        }
     }
 
     suspend fun addTrackToPlaylist(playlistId: String, trackId: String): Result<Unit> {
         val session = requireValidSession().getOrElse { return Result.failure(it) }
-        return apiClient.addTracksToPlaylist(session.accessToken, playlistId, listOf(trackId))
+        return apiClient.addTracksToPlaylist(session.accessToken, playlistId, listOf(trackId)).onSuccess {
+            withContext(Dispatchers.IO) { db.trackCollectionCacheDao().delete("playlist:$playlistId") }
+        }
     }
 
     suspend fun removeTrackFromPlaylist(playlistId: String, trackId: String): Result<Unit> {
         val session = requireValidSession().getOrElse { return Result.failure(it) }
-        return apiClient.removeTrackFromPlaylist(session.accessToken, playlistId, trackId)
+        return apiClient.removeTrackFromPlaylist(session.accessToken, playlistId, trackId).onSuccess {
+            withContext(Dispatchers.IO) {
+                val cached = loadCachedPlaylistTracks(playlistId)
+                if (cached.isNotEmpty()) {
+                    saveCachedTracks("playlist:$playlistId", cached.filterNot { it.id == trackId })
+                }
+            }
+        }
     }
 
     suspend fun reorderPlaylistTrack(playlistId: String, fromIndex: Int, toIndex: Int): Result<Unit> {
         val session = requireValidSession().getOrElse { return Result.failure(it) }
         val insertBefore = if (toIndex > fromIndex) toIndex + 1 else toIndex
-        return apiClient.reorderPlaylistTrack(session.accessToken, playlistId, fromIndex, insertBefore)
+        return apiClient.reorderPlaylistTrack(session.accessToken, playlistId, fromIndex, insertBefore).onSuccess {
+            withContext(Dispatchers.IO) {
+                val cached = loadCachedPlaylistTracks(playlistId).toMutableList()
+                if (fromIndex in cached.indices && toIndex in cached.indices) {
+                    val item = cached.removeAt(fromIndex)
+                    cached.add(toIndex, item)
+                    saveCachedTracks("playlist:$playlistId", cached)
+                }
+            }
+        }
     }
 
     // ---------- Local Cache, Track Matches, Lyrics, History & Stats ----------
@@ -305,6 +403,8 @@ class RedpotifyRepository(
         db.lyricsDao().clearAll()
         db.trackMatchDao().clearAutoMatches()
         db.homeCacheDao().clear()
+        db.playlistCacheDao().clearAll()
+        db.trackCollectionCacheDao().clearAll()
     }
 
     private fun SpotifyTrack.toEntity() = CachedTrackEntity(
@@ -330,5 +430,29 @@ class RedpotifyRepository(
         coverUrl = coverUrl,
         isrc = isrc,
         isLiked = isLiked
+    )
+
+    private fun SpotifyPlaylist.toEntity(sortOrder: Int, now: Long) = CachedPlaylistEntity(
+        playlistId = id,
+        name = name,
+        description = description,
+        owner = owner,
+        ownerId = ownerId,
+        trackCount = trackCount,
+        coverUrl = coverUrl,
+        isOwnedByMe = isOwnedByMe,
+        sortOrder = sortOrder,
+        updatedAtMs = now
+    )
+
+    private fun CachedPlaylistEntity.toDomain() = SpotifyPlaylist(
+        id = playlistId,
+        name = name,
+        description = description,
+        owner = owner,
+        ownerId = ownerId,
+        trackCount = trackCount,
+        coverUrl = coverUrl,
+        isOwnedByMe = isOwnedByMe
     )
 }

@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
 data class ArtistStatRow(
@@ -67,6 +68,39 @@ interface HomeCacheDao {
 
     @Query("DELETE FROM cached_home")
     suspend fun clear()
+}
+
+@Dao
+interface PlaylistCacheDao {
+    @Query("SELECT * FROM cached_playlists ORDER BY sortOrder ASC")
+    suspend fun getAll(): List<CachedPlaylistEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(playlists: List<CachedPlaylistEntity>)
+
+    @Query("DELETE FROM cached_playlists")
+    suspend fun clearAll()
+
+    @Transaction
+    suspend fun replaceAll(playlists: List<CachedPlaylistEntity>) {
+        clearAll()
+        if (playlists.isNotEmpty()) upsertAll(playlists)
+    }
+}
+
+@Dao
+interface TrackCollectionCacheDao {
+    @Query("SELECT * FROM cached_track_collections WHERE collectionKey = :key LIMIT 1")
+    suspend fun get(key: String): CachedTrackCollectionEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: CachedTrackCollectionEntity)
+
+    @Query("DELETE FROM cached_track_collections WHERE collectionKey = :key")
+    suspend fun delete(key: String)
+
+    @Query("DELETE FROM cached_track_collections")
+    suspend fun clearAll()
 }
 
 @Dao

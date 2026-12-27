@@ -75,3 +75,24 @@ data class PlayHistoryEntity(
     val playCount: Int,
     val totalListenMs: Long
 )
+
+@Entity(tableName = "cached_playlists")
+data class CachedPlaylistEntity(
+    @PrimaryKey val playlistId: String,
+    val name: String,
+    val description: String,
+    val owner: String,
+    val ownerId: String?,
+    val trackCount: Int,
+    val coverUrl: String?,
+    val isOwnedByMe: Boolean,
+    val sortOrder: Int,
+    val updatedAtMs: Long
+)
+
+@Entity(tableName = "cached_track_collections")
+data class CachedTrackCollectionEntity(
+    @PrimaryKey val collectionKey: String,
+    val payloadJson: String,
+    val updatedAtMs: Long
+)

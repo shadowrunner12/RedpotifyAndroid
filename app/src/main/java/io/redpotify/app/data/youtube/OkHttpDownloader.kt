@@ -1,5 +1,6 @@
 package io.redpotify.app.data.youtube
 
+import io.redpotify.app.core.security.YouTubeSession
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -10,17 +11,25 @@ import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import java.io.IOException
 
 /**
- * Clean OkHttp-backed NewPipeExtractor Downloader ported from RedTube.
- * Uses `clientProvider()` dynamically so proxy / DNS family changes take effect immediately.
+ * Clean OkHttp-backed NewPipeExtractor Downloader ported from RedTube:
+ * - Uses `clientProvider()` dynamically so proxy / DNS family changes take effect immediately.
+ * - Preserves NewPipeExtractor's native mobile client headers (`VISIONOS`, `ANDROID`, `IOS`, `TVHTML5`)
+ *   untouched so YouTube never rejects them with invalid client errors.
+ * - On YouTube Web hosts (`www.youtube.com`, `m.youtube.com`, `music.youtube.com`), attaches the user's
+ *   encrypted YouTube session cookies + `SAPISIDHASH` Authorization for WEB client requests so VPN IPs
+ *   bypass "Sign in to confirm you're not a bot".
+ * - Never leaks YouTube cookies to non-YouTube hosts.
  */
 class OkHttpDownloader(
-    private val clientProvider: () -> OkHttpClient
+    private val clientProvider: () -> OkHttpClient,
+    private val ytSessionProvider: () -> YouTubeSession? = { null }
 ) : Downloader() {
 
     companion object {
         const val USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
         private const val YOUTUBE_CONSENT_COOKIE = "SOCS=CAI"
+        private val WEB_CLIENT_NAMES = setOf("1", "2", "67")
 
         internal fun isYouTubeWebHost(url: String): Boolean {
             val host = url.toHttpUrlOrNull()?.host?.lowercase() ?: return false
@@ -46,9 +55,13 @@ class OkHttpDownloader(
 
         var hasCookie = false
         var hasAcceptLanguage = false
+        var ytClientName: String? = null
         for ((headerName, headerValueList) in headers) {
             if (headerName.equals("Cookie", ignoreCase = true)) hasCookie = true
             if (headerName.equals("Accept-Language", ignoreCase = true)) hasAcceptLanguage = true
+            if (headerName.equals("X-YouTube-Client-Name", ignoreCase = true)) {
+                ytClientName = headerValueList.firstOrNull()
+            }
             if (headerValueList.size > 1) {
                 requestBuilder.removeHeader(headerName)
                 for (value in headerValueList) {
@@ -62,8 +75,47 @@ class OkHttpDownloader(
         if (!hasAcceptLanguage) {
             requestBuilder.header("Accept-Language", "en-US,en;q=0.9")
         }
-        if (isYouTubeWebHost(url) && !hasCookie) {
-            requestBuilder.header("Cookie", YOUTUBE_CONSENT_COOKIE)
+
+        val bodyPreview = if (dataToSend != null && url.contains("/youtubei/")) {
+            runCatching { String(dataToSend, Charsets.UTF_8) }.getOrDefault("")
+        } else {
+            ""
+        }
+        val isNonWebBody = bodyPreview.contains("\"VISIONOS\"") ||
+            bodyPreview.contains("\"ANDROID") ||
+            bodyPreview.contains("\"IOS\"") ||
+            bodyPreview.contains("\"TVHTML5")
+        val isWebClientRequest = !isNonWebBody && (
+            ytClientName in WEB_CLIENT_NAMES ||
+                (ytClientName == null && !url.contains("/youtubei/")) ||
+                (ytClientName == null && (
+                    bodyPreview.contains("\"WEB\"") ||
+                        bodyPreview.contains("\"MWEB\"") ||
+                        bodyPreview.contains("\"WEB_REMIX\"")
+                    ))
+            )
+
+        if (isYouTubeWebHost(url) && isWebClientRequest) {
+            val activeSession = ytSessionProvider()
+            if (activeSession != null && activeSession.cookieHeader.isNotBlank()) {
+                val cookie = if (activeSession.cookieHeader.contains("SOCS=")) {
+                    activeSession.cookieHeader
+                } else {
+                    "${activeSession.cookieHeader}; $YOUTUBE_CONSENT_COOKIE"
+                }
+                requestBuilder.header("Cookie", cookie)
+                if (activeSession.sapisid.isNotBlank() && url.contains("/youtubei/")) {
+                    requestBuilder.header(
+                        "Authorization",
+                        YouTubeAuthHelper.buildFullAuthHeader(activeSession.cookieHeader, activeSession.sapisid)
+                    )
+                    requestBuilder.header("Origin", YouTubeAuthHelper.YOUTUBE_ORIGIN)
+                    requestBuilder.header("X-Origin", YouTubeAuthHelper.YOUTUBE_ORIGIN)
+                    requestBuilder.header("X-Goog-AuthUser", "0")
+                }
+            } else if (!hasCookie) {
+                requestBuilder.header("Cookie", YOUTUBE_CONSENT_COOKIE)
+            }
         }
 
         clientProvider().newCall(requestBuilder.build()).execute().use { response ->

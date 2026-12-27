@@ -24,7 +24,7 @@ class RoomMigrationTest {
     )
 
     @Test
-    fun migrate1To2PreservesManualMatchesAndPlayHistory() {
+    fun migrate1To3PreservesManualMatchesAndPlayHistoryAndAddsCacheTables() {
         helper.createDatabase(testDbName, 1).apply {
             execSQL(
                 """
@@ -45,9 +45,10 @@ class RoomMigrationTest {
 
         val migrated = helper.runMigrationsAndValidate(
             testDbName,
-            2,
+            3,
             true,
-            RedpotifyDatabase.MIGRATION_1_2
+            RedpotifyDatabase.MIGRATION_1_2,
+            RedpotifyDatabase.MIGRATION_2_3
         )
 
         migrated.query("SELECT videoId, isManualOverride FROM track_source_matches WHERE spotifyId = 'sp_track_1'").use { c ->
@@ -58,6 +59,17 @@ class RoomMigrationTest {
         migrated.query("SELECT playCount FROM play_history WHERE spotifyId = 'sp_track_1'").use { c ->
             assertEquals(true, c.moveToFirst())
             assertEquals(4, c.getInt(0))
+        }
+        migrated.execSQL(
+            """
+            INSERT INTO cached_playlists
+            (playlistId, name, description, owner, ownerId, trackCount, coverUrl, isOwnedByMe, sortOrder, updatedAtMs)
+            VALUES ('pl_1', 'My Mix', 'Desc', 'Me', 'u1', 12, NULL, 1, 0, 1700000000000)
+            """.trimIndent()
+        )
+        migrated.query("SELECT name FROM cached_playlists WHERE playlistId = 'pl_1'").use { c ->
+            assertEquals(true, c.moveToFirst())
+            assertEquals("My Mix", c.getString(0))
         }
         migrated.close()
     }

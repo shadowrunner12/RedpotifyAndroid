@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -16,10 +17,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -31,7 +34,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.redpotify.app.AppContainer
 import io.redpotify.app.R
@@ -45,6 +51,7 @@ import io.redpotify.app.ui.components.SkeletonListPlaceholder
 import io.redpotify.app.ui.components.StateMessageCard
 import io.redpotify.app.ui.components.TrackRow
 import io.redpotify.app.ui.theme.BidiText
+import io.redpotify.app.ui.theme.RedpotifyCrimson
 import kotlinx.coroutines.delay
 
 private enum class SearchTab { ALL, TRACKS, PLAYLISTS, ALBUMS, ARTISTS }
@@ -53,6 +60,7 @@ private enum class SearchTab { ALL, TRACKS, PLAYLISTS, ALBUMS, ARTISTS }
 fun SearchScreen(
     container: AppContainer,
     onOpenLogin: () -> Unit,
+    onOpenGenre: (DiscoverGenre) -> Unit,
     onPlayTrack: (SpotifyTrack, List<SpotifyTrack>) -> Unit,
     onOpenPlaylist: (SpotifyPlaylist) -> Unit,
     onOpenAlbum: (SpotifyAlbum) -> Unit,
@@ -60,6 +68,8 @@ fun SearchScreen(
     onTrackMore: (SpotifyTrack) -> Unit
 ) {
     val session by container.repository.sessionFlow.collectAsState()
+    val playerState by container.playerController.uiState.collectAsState()
+    val isFa = LocalLocale.current.language == "fa"
     var query by rememberSaveable { mutableStateOf("") }
     var tab by rememberSaveable { mutableStateOf(SearchTab.ALL) }
     var results by remember { mutableStateOf(SearchCatalogResults()) }
@@ -84,10 +94,19 @@ fun SearchScreen(
     }
 
     Column(Modifier.fillMaxSize()) {
+        Text(
+            text = stringResource(R.string.nav_search),
+            style = MaterialTheme.typography.headlineMedium,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 6.dp)
+        )
+
         OutlinedTextField(
             value = query,
             onValueChange = { query = it },
-            placeholder = { Text("Songs, artists, albums, playlists…") },
+            placeholder = {
+                Text(if (isFa) "آهنگ، خواننده، آلبوم یا پلی‌لیست…" else "What do you want to listen to?")
+            },
             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
             trailingIcon = {
                 if (query.isNotEmpty()) {
@@ -97,10 +116,16 @@ fun SearchScreen(
                 }
             },
             singleLine = true,
-            shape = RoundedCornerShape(14.dp),
+            shape = RoundedCornerShape(12.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                focusedBorderColor = RedpotifyCrimson,
+                unfocusedBorderColor = Color.Transparent
+            ),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp)
+                .padding(horizontal = 16.dp, vertical = 4.dp)
         )
 
         if (session == null) {
@@ -113,16 +138,23 @@ fun SearchScreen(
             return
         }
 
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            items(SearchTab.entries) { t ->
-                FilterChip(
-                    selected = tab == t,
-                    onClick = { tab = t },
-                    label = { Text(t.name.lowercase().replaceFirstChar { it.uppercase() }) }
-                )
+        if (query.trim().length >= 2) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(SearchTab.entries) { t ->
+                    FilterChip(
+                        selected = tab == t,
+                        onClick = { tab = t },
+                        label = { Text(t.name.lowercase().replaceFirstChar { it.uppercase() }) },
+                        shape = RoundedCornerShape(50),
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = RedpotifyCrimson,
+                            selectedLabelColor = Color.White
+                        )
+                    )
+                }
             }
         }
 
@@ -132,14 +164,45 @@ fun SearchScreen(
                 title = "Search failed",
                 subtitle = errorMsg.orEmpty()
             )
-            query.trim().length < 2 -> StateMessageCard(
-                title = "Discover music",
-                subtitle = "Type at least 2 characters to search tracks, playlists, albums, and artists."
-            )
+            query.trim().length < 2 -> {
+                // Spotify-style Browse All genre grid when search box is empty
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(top = 10.dp, bottom = 152.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    item {
+                        Text(
+                            text = if (isFa) "مرور سبک‌ها" else "Browse all",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 16.dp)
+                        )
+                    }
+                    items(DISCOVER_GENRES.take(10).chunked(2)) { pair ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            pair.forEach { genre ->
+                                GenreTileCard(
+                                    genre = genre,
+                                    isFa = isFa,
+                                    onClick = { onOpenGenre(genre) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            if (pair.size == 1) Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
             else -> {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 120.dp)
+                    contentPadding = PaddingValues(bottom = 152.dp)
                 ) {
                     if (tab == SearchTab.ALL || tab == SearchTab.TRACKS) {
                         if (results.tracks.isNotEmpty()) {
@@ -147,12 +210,16 @@ fun SearchScreen(
                                 Text(
                                     "Tracks",
                                     style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                                 )
                             }
                             items(results.tracks, key = { "tr_${it.id}" }) { track ->
+                                val isCurrent = playerState.currentTrack?.id == track.id
                                 TrackRow(
                                     track = track,
+                                    isPlaying = isCurrent,
+                                    isLoading = isCurrent && (playerState.isLoading || playerState.isBuffering),
                                     onClick = { onPlayTrack(track, results.tracks) },
                                     onMoreClick = { onTrackMore(track) }
                                 )
@@ -166,6 +233,7 @@ fun SearchScreen(
                                 Text(
                                     "Artists",
                                     style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                                 )
                             }
@@ -191,6 +259,7 @@ fun SearchScreen(
                                 Text(
                                     "Albums",
                                     style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                                 )
                             }
@@ -223,6 +292,7 @@ fun SearchScreen(
                                 Text(
                                     "Playlists",
                                     style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                                 )
                             }

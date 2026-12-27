@@ -11,6 +11,7 @@ import io.redpotify.app.core.network.NetworkDiagnostics
 import io.redpotify.app.core.network.NetworkFactory
 import io.redpotify.app.core.network.NetworkMonitor
 import io.redpotify.app.core.security.EncryptedSessionStore
+import io.redpotify.app.core.security.EncryptedYouTubeSessionStore
 import io.redpotify.app.data.local.RedpotifyDatabase
 import io.redpotify.app.data.lyrics.LrclibClient
 import io.redpotify.app.data.preferences.SettingsRepository
@@ -39,6 +40,7 @@ class AppContainer(context: Context) {
     val networkDiagnostics = NetworkDiagnostics(networkFactory, networkMonitor)
     val spotifyConfigRegistry = SpotifyConfigRegistry()
     val sessionStore = EncryptedSessionStore(appContext)
+    val youtubeSessionStore = EncryptedYouTubeSessionStore(appContext)
     val database = RedpotifyDatabase.create(appContext)
     val spotifyAuthClient = SpotifyAuthClient(
         clientProvider = { networkFactory.spotifyClient() },
@@ -55,7 +57,11 @@ class AppContainer(context: Context) {
         db = database,
         settingsRepository = settingsRepository
     )
-    val audioExtractor = YouTubeAudioExtractor(audioClientProvider = { networkFactory.audioClient() })
+    val audioExtractor = YouTubeAudioExtractor(
+        audioClientProvider = { networkFactory.audioClient() },
+        ytSessionProvider = { youtubeSessionStore.session.value },
+        cacheRootDir = appContext.cacheDir
+    )
     val lrclibClient = LrclibClient(clientProvider = { networkFactory.spotifyClient() })
     val sponsorBlockClient = SponsorBlockClient(clientProvider = { networkFactory.audioClient() })
     val downloadManager = io.redpotify.app.data.download.OfflineDownloadManager(appContext, database.downloadDao())

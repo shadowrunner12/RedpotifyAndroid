@@ -11,6 +11,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -40,6 +41,7 @@ data class SpotifyProfile(
     val avatarUrl: String?
 )
 
+@Serializable
 data class SearchCatalogResults(
     val tracks: List<SpotifyTrack> = emptyList(),
     val playlists: List<SpotifyPlaylist> = emptyList(),
@@ -827,7 +829,7 @@ class SpotifyApiClient(
         }
     }
 
-    // ---------- Personalized Blended Home Feed ----------
+    // ---------- Personalized Blended Home Feed (10-14 Rich Shelves) ----------
 
     suspend fun fetchHomeFeed(token: String, blend: HomeBlendInput): Result<List<HomeSection>> =
         withContext(Dispatchers.IO) {
@@ -839,13 +841,22 @@ class SpotifyApiClient(
                     put("sectionItemsLimit", 16)
                 }
 
-                val (pfHome, spotifyRecent, likedRes) = coroutineScope {
-                    val h = async {
-                        pathfinderQuery(token, "home", vars) ?: pathfinderQuery(token, "homeV2", vars)
-                    }
+                // Wave 1: parallel real Spotify endpoints (Pathfinder Home, Recently Played, Top Tracks, Top Artists, Liked Songs, New Releases)
+                val wave1 = coroutineScope {
+                    val h = async { pathfinderQuery(token, "home", vars) ?: pathfinderQuery(token, "homeV2", vars) }
                     val rec = async { fetchSpotifyRecentlyPlayed(token, 20) }
+                    val topTr = async { fetchSpotifyTopTracks(token, 20) }
+                    val topAr = async { fetchSpotifyTopArtists(token, 15) }
                     val liked = async { fetchLikedSongs(token, 0, 20).getOrDefault(emptyList()) }
-                    Triple(h.await(), rec.await(), liked.await())
+                    val newRel = async { fetchNewReleases(token, 14) }
+                    Wave1HomeData(
+                        pfHome = h.await(),
+                        recent = rec.await(),
+                        topTracks = topTr.await(),
+                        topArtists = topAr.await(),
+                        liked = liked.await(),
+                        newReleases = newRel.await()
+                    )
                 }
 
                 val sections = mutableListOf<HomeSection>()
@@ -856,21 +867,48 @@ class SpotifyApiClient(
                     sections.add(sec.copy(items = deduped))
                 }
 
+                fun SpotifyTrack.toCard(badge: String? = null) = HomeCard(
+                    id = id,
+                    kind = "track",
+                    title = name,
+                    subtitle = artistDisplay,
+                    coverUrl = coverUrl,
+                    badge = badge,
+                    albumName = albumName.takeIf { it.isNotBlank() },
+                    durationMs = durationMs.takeIf { it > 0 }
+                )
+
+                fun SpotifyPlaylist.toCard(badge: String? = null) = HomeCard(
+                    id = id,
+                    kind = "playlist",
+                    title = name,
+                    subtitle = description.ifBlank { "By $owner" },
+                    coverUrl = coverUrl,
+                    badge = badge
+                )
+
+                fun SpotifyAlbum.toCard(badge: String? = "ALBUM") = HomeCard(
+                    id = id,
+                    kind = "album",
+                    title = name,
+                    subtitle = artist.ifBlank { "Album" },
+                    coverUrl = coverUrl,
+                    badge = badge
+                )
+
+                fun SpotifyArtist.toCard() = HomeCard(
+                    id = id,
+                    kind = "artist",
+                    title = name,
+                    subtitle = "Artist",
+                    coverUrl = coverUrl
+                )
+
                 // 1. Blended Jump back in (local Redpotify history first, then Spotify recently played)
-                val jumpCards = (blend.localRecentTracks.take(12) + spotifyRecent.take(12))
+                val jumpCards = (blend.localRecentTracks.take(12) + wave1.recent.take(12))
                     .distinctBy { it.id }
-                    .take(14)
-                    .map { t ->
-                        HomeCard(
-                            id = t.id,
-                            kind = "track",
-                            title = t.name,
-                            subtitle = t.artistDisplay,
-                            coverUrl = t.coverUrl,
-                            albumName = t.albumName.takeIf { it.isNotBlank() },
-                            durationMs = t.durationMs.takeIf { it > 0 }
-                        )
-                    }
+                    .take(16)
+                    .map { it.toCard() }
                 if (jumpCards.isNotEmpty()) {
                     pushUnique(
                         HomeSection(
@@ -882,54 +920,111 @@ class SpotifyApiClient(
                     )
                 }
 
-                // 2. Real Spotify Pathfinder Home shelves (Made For You, Daily Mix, etc.)
-                pfHome?.let { root ->
+                // 2. Real Spotify Pathfinder Home shelves (Made For You, Daily Mix, Discover Weekly, etc.)
+                wave1.pfHome?.let { root ->
                     parsePathfinderHomeSections(root).forEach { pushUnique(it) }
                 }
 
-                // 3. Taste-blended shelves (local top artists + liked artists)
+                // 3. Your Top Tracks / Heavy Rotation (from Spotify top tracks + liked songs)
+                val heavyTracks = (wave1.topTracks + wave1.liked.take(10))
+                    .distinctBy { it.id }
+                    .take(14)
+                    .map { it.toCard() }
+                if (heavyTracks.isNotEmpty()) {
+                    pushUnique(
+                        HomeSection(
+                            title = "Your Heavy Rotation",
+                            eyebrow = "Songs you can't stop playing",
+                            category = "music",
+                            items = heavyTracks
+                        )
+                    )
+                }
+
+                // Build personalized seed artists from local history + Spotify top artists + recent + liked
                 val seedArtists = (blend.localTopArtists +
+                    wave1.topArtists.map { it.name } +
                     blend.localRecentTracks.mapNotNull { it.artists.firstOrNull() } +
-                    spotifyRecent.mapNotNull { it.artists.firstOrNull() } +
-                    likedRes.mapNotNull { it.artists.firstOrNull() })
+                    wave1.recent.mapNotNull { it.artists.firstOrNull() } +
+                    wave1.liked.mapNotNull { it.artists.firstOrNull() })
                     .map { it.trim() }
                     .filter { it.isNotBlank() && !it.equals("unknown", ignoreCase = true) }
                     .distinctBy { it.lowercase() }
 
-                val seed1 = seedArtists.getOrNull(blend.rotationSeed % seedArtists.size.coerceAtLeast(1))
-                val seed2 = seedArtists.getOrNull((blend.rotationSeed + 1) % seedArtists.size.coerceAtLeast(1))
+                val seedCount = seedArtists.size.coerceAtLeast(1)
+                val seed1 = seedArtists.getOrNull(blend.rotationSeed % seedCount)
+                val seed2 = seedArtists.getOrNull((blend.rotationSeed + 1) % seedCount)?.takeIf { it != seed1 }
+                val seed3 = seedArtists.getOrNull((blend.rotationSeed + 2) % seedCount)?.takeIf { it != seed1 && it != seed2 }
 
-                val (mixRes, likeRes, artistRes, hitsRes) = coroutineScope {
-                    val m = async { searchCatalog(token, "Daily Mix").getOrDefault(SearchCatalogResults()) }
-                    val l = async {
+                val hitsQueries = listOf(
+                    "Today's Top Hits" to "Today's Biggest Hits",
+                    "Top 50 Global" to "Global Top Charts",
+                    "Viral 50 Global" to "Viral Right Now",
+                    "Pop Rising" to "Pop Rising"
+                )
+                val (hitsQuery, hitsTitle) = hitsQueries[blend.rotationSeed % hitsQueries.size]
+
+                val eraQueries = listOf(
+                    "All Out 2010s" to "Throwback: 2010s Essentials",
+                    "All Out 2000s" to "Throwback: 2000s Icons",
+                    "All Out 2020s" to "Best of the 2020s",
+                    "All Out 90s" to "90s Classics"
+                )
+                val (eraQuery, eraTitle) = eraQueries[blend.rotationSeed % eraQueries.size]
+
+                val (moodQuery, moodTitle, moodEye) = when (blend.localHour) {
+                    in 5..11 -> Triple("Morning Coffee Acoustic", "Morning Boost", "Start your day right")
+                    in 12..17 -> Triple("Focus Flow Lo-Fi Beats", "Focus & Flow", "Afternoon soundtrack")
+                    in 18..21 -> Triple("Evening Chill Acoustic", "Evening Unwind", "Relax and decompress")
+                    else -> Triple("Late Night Drive Synth", "Late Night Vibes", "After-hours mood")
+                }
+
+                // Wave 2: rich parallel catalog enrichment so Home always has 10-14 varied shelves
+                val wave2 = coroutineScope {
+                    val dailyMix = async { searchCatalog(token, "Daily Mix").getOrDefault(SearchCatalogResults()) }
+                    val likeSeed1 = async {
                         val q = seed1?.let { "$it mix" } ?: "Discover Weekly"
                         searchCatalog(token, q).getOrDefault(SearchCatalogResults())
                     }
-                    val a = async {
+                    val likeSeed2 = async {
                         val q = seed2 ?: "Top Artists ${Year.now().value}"
                         searchCatalog(token, q).getOrDefault(SearchCatalogResults())
                     }
-                    val h = async { searchCatalog(token, "Today's Top Hits").getOrDefault(SearchCatalogResults()) }
-                    listOf(m.await(), l.await(), a.await(), h.await())
+                    val radioSeed = async {
+                        val q = seed3?.let { "$it Radio" } ?: "Popular Radio"
+                        searchCatalog(token, q).getOrDefault(SearchCatalogResults())
+                    }
+                    val hits = async { searchCatalog(token, hitsQuery).getOrDefault(SearchCatalogResults()) }
+                    val mood = async { searchCatalog(token, moodQuery).getOrDefault(SearchCatalogResults()) }
+                    val era = async { searchCatalog(token, eraQuery).getOrDefault(SearchCatalogResults()) }
+                    val newMusic = async { searchCatalog(token, "New Music Friday").getOrDefault(SearchCatalogResults()) }
+
+                    Wave2HomeData(
+                        dailyMix = dailyMix.await(),
+                        likeSeed1 = likeSeed1.await(),
+                        likeSeed2 = likeSeed2.await(),
+                        radioSeed = radioSeed.await(),
+                        hits = hits.await(),
+                        mood = mood.await(),
+                        era = era.await(),
+                        newMusic = newMusic.await()
+                    )
                 }
 
+                // 4. Made For You (Daily Mixes)
                 pushUnique(
                     HomeSection(
                         title = "Made For You",
                         eyebrow = blend.displayName?.let { "Made for $it" } ?: "Personalized mixes",
                         category = "mixes",
-                        items = mixRes.playlists.take(10).map { p ->
-                            HomeCard(p.id, "playlist", p.name, p.description.ifBlank { "By ${p.owner}" }, p.coverUrl, "MIX")
-                        }
+                        items = wave2.dailyMix.playlists.take(12).map { it.toCard("MIX") }
                     )
                 )
 
+                // 5. More like <Seed Artist 1>
                 if (seed1 != null) {
-                    val cards = likeRes.playlists.take(5).map { p ->
-                        HomeCard(p.id, "playlist", p.name, p.description.ifBlank { "By ${p.owner}" }, p.coverUrl, "MIX")
-                    } + likeRes.tracks.take(8).map { t ->
-                        HomeCard(t.id, "track", t.name, t.artistDisplay, t.coverUrl, null, t.albumName, t.durationMs)
-                    }
+                    val cards = wave2.likeSeed1.playlists.take(5).map { it.toCard("MIX") } +
+                        wave2.likeSeed1.tracks.take(8).map { it.toCard() }
                     pushUnique(
                         HomeSection(
                             title = "More like $seed1",
@@ -940,33 +1035,145 @@ class SpotifyApiClient(
                     )
                 }
 
-                val favArtists = (artistRes.artists + likeRes.artists + hitsRes.artists)
-                    .distinctBy { it.id }
-                    .take(12)
-                    .map { a -> HomeCard(a.id, "artist", a.name, "Artist", a.coverUrl) }
+                // 6. Time-of-day Mood Shelf
+                val moodCards = wave2.mood.playlists.take(6).map { it.toCard() } +
+                    wave2.mood.tracks.take(6).map { it.toCard() }
                 pushUnique(
                     HomeSection(
-                        title = "Similar & Favorite Artists",
+                        title = moodTitle,
+                        eyebrow = moodEye,
+                        category = "playlists",
+                        items = moodCards
+                    )
+                )
+
+                // 7. Popular Radio
+                val radioCards = wave2.radioSeed.playlists.take(10).map { it.toCard("RADIO") }
+                pushUnique(
+                    HomeSection(
+                        title = seed3?.let { "Radio & Mixes like $it" } ?: "Popular Radio",
+                        eyebrow = "Non-stop artist stations",
+                        category = "radio",
+                        items = radioCards
+                    )
+                )
+
+                // 8. New Releases for You (Albums + New Music Friday)
+                val releaseCards = wave1.newReleases.map { it.toCard("NEW") } +
+                    wave2.newMusic.albums.take(6).map { it.toCard("NEW") } +
+                    wave2.newMusic.playlists.take(4).map { it.toCard("NEW") }
+                pushUnique(
+                    HomeSection(
+                        title = "New Releases",
+                        eyebrow = "Fresh albums & singles",
+                        category = "albums",
+                        items = releaseCards.take(14)
+                    )
+                )
+
+                // 9. Today's Biggest Hits (Rotating Charts)
+                val hitCards = wave2.hits.tracks.take(10).map { it.toCard() } +
+                    wave2.hits.playlists.take(4).map { it.toCard() }
+                pushUnique(
+                    HomeSection(
+                        title = hitsTitle,
+                        eyebrow = "Trending right now",
+                        category = "music",
+                        items = hitCards
+                    )
+                )
+
+                // 10. Similar & Favorite Artists (Circular avatars)
+                val favArtists = (wave1.topArtists + wave2.likeSeed2.artists + wave2.likeSeed1.artists + wave2.hits.artists)
+                    .distinctBy { it.id }
+                    .take(14)
+                    .map { it.toCard() }
+                pushUnique(
+                    HomeSection(
+                        title = "Your Favorite Artists",
                         eyebrow = "Based on your plays",
                         category = "artists",
                         items = favArtists
                     )
                 )
 
+                // 11. More from <Seed Artist 2>
+                if (seed2 != null) {
+                    val seed2Cards = wave2.likeSeed2.albums.take(6).map { it.toCard() } +
+                        wave2.likeSeed2.tracks.take(6).map { it.toCard() }
+                    pushUnique(
+                        HomeSection(
+                            title = "Best of $seed2",
+                            eyebrow = "Albums & top tracks",
+                            category = "albums",
+                            items = seed2Cards
+                        )
+                    )
+                }
+
+                // 12. Throwback Era Mix
+                val eraCards = wave2.era.playlists.take(6).map { it.toCard() } +
+                    wave2.era.tracks.take(6).map { it.toCard() }
                 pushUnique(
                     HomeSection(
-                        title = "Today's Biggest Hits",
-                        eyebrow = "Trending right now",
+                        title = eraTitle,
+                        eyebrow = "Timeless favorites",
+                        category = "playlists",
+                        items = eraCards
+                    )
+                )
+
+                // 13. Recommended Albums
+                val albumCards = (wave2.likeSeed1.albums + wave2.hits.albums + wave2.dailyMix.albums)
+                    .distinctBy { it.id }
+                    .take(12)
+                    .map { it.toCard() }
+                pushUnique(
+                    HomeSection(
+                        title = "Albums for You",
+                        eyebrow = "Picked to match your taste",
+                        category = "albums",
+                        items = albumCards
+                    )
+                )
+
+                // 14. Fresh Picks / Recommended Tracks
+                val recTracks = (wave2.newMusic.tracks + wave2.mood.tracks + wave2.era.tracks)
+                    .distinctBy { it.id }
+                    .take(14)
+                    .map { it.toCard() }
+                pushUnique(
+                    HomeSection(
+                        title = "Recommended for Today",
+                        eyebrow = "Discover something new",
                         category = "music",
-                        items = hitsRes.tracks.take(10).map { t ->
-                            HomeCard(t.id, "track", t.name, t.artistDisplay, t.coverUrl, null, t.albumName, t.durationMs)
-                        }
+                        items = recTracks
                     )
                 )
 
                 sections
             }
         }
+
+    private data class Wave1HomeData(
+        val pfHome: JsonObject?,
+        val recent: List<SpotifyTrack>,
+        val topTracks: List<SpotifyTrack>,
+        val topArtists: List<SpotifyArtist>,
+        val liked: List<SpotifyTrack>,
+        val newReleases: List<SpotifyAlbum>
+    )
+
+    private data class Wave2HomeData(
+        val dailyMix: SearchCatalogResults,
+        val likeSeed1: SearchCatalogResults,
+        val likeSeed2: SearchCatalogResults,
+        val radioSeed: SearchCatalogResults,
+        val hits: SearchCatalogResults,
+        val mood: SearchCatalogResults,
+        val era: SearchCatalogResults,
+        val newMusic: SearchCatalogResults
+    )
 
     private fun fetchSpotifyRecentlyPlayed(token: String, limit: Int): List<SpotifyTrack> {
         return runCatching {
@@ -975,6 +1182,49 @@ class SpotifyApiClient(
             val root = json.parseToJsonElement(body).jsonObject
             root.arr("items")?.mapNotNull { el ->
                 el.obj("track")?.let { parseWebApiTrack(it) }
+            }.orEmpty().distinctBy { it.id }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun fetchSpotifyTopTracks(token: String, limit: Int): List<SpotifyTrack> {
+        return runCatching {
+            val (code, body) = webApiCall("GET", "/me/top/tracks?time_range=short_term&limit=$limit", token)
+            if (code !in 200..299) return@runCatching emptyList()
+            val root = json.parseToJsonElement(body).jsonObject
+            root.arr("items")?.mapNotNull { el ->
+                (el as? JsonObject)?.let { parseWebApiTrack(it) }
+            }.orEmpty().distinctBy { it.id }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun fetchSpotifyTopArtists(token: String, limit: Int): List<SpotifyArtist> {
+        return runCatching {
+            val (code, body) = webApiCall("GET", "/me/top/artists?time_range=medium_term&limit=$limit", token)
+            if (code !in 200..299) return@runCatching emptyList()
+            val root = json.parseToJsonElement(body).jsonObject
+            root.arr("items")?.mapNotNull { el ->
+                val obj = el as? JsonObject ?: return@mapNotNull null
+                val id = obj.str("id") ?: return@mapNotNull null
+                val name = obj.str("name") ?: return@mapNotNull null
+                val cover = obj.arr("images")?.firstOrNull()?.str("url")
+                SpotifyArtist(id = id, name = name, coverUrl = cover)
+            }.orEmpty().distinctBy { it.id }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun fetchNewReleases(token: String, limit: Int): List<SpotifyAlbum> {
+        return runCatching {
+            val (code, body) = webApiCall("GET", "/browse/new-releases?limit=$limit", token)
+            if (code !in 200..299) return@runCatching emptyList()
+            val root = json.parseToJsonElement(body).jsonObject
+            root.obj("albums")?.arr("items")?.mapNotNull { el ->
+                val obj = el as? JsonObject ?: return@mapNotNull null
+                val id = obj.str("id") ?: return@mapNotNull null
+                val name = obj.str("name") ?: return@mapNotNull null
+                val artist = obj.arr("artists")?.firstOrNull()?.str("name") ?: "Album"
+                val rel = obj.str("release_date").orEmpty()
+                val cover = obj.arr("images")?.firstOrNull()?.str("url")
+                SpotifyAlbum(id = id, name = name, artist = artist, releaseDate = rel, coverUrl = cover)
             }.orEmpty().distinctBy { it.id }
         }.getOrDefault(emptyList())
     }

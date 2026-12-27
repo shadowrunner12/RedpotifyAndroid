@@ -2,6 +2,9 @@
 
 All notable changes to Redpotify for Android are documented here.
 
+## [1.1.0] - 2026-12-27
+- YouTube WebView/cookie sign-in & multi-client playback fix, Room v3 library/playlist caching, 10-14 Home shelves, Discover genres tab, Spotify-grade UI redesign (modern bottom bar, persistent MiniPlayer, 100% opaque FullPlayer, fixed Settings layout)
+
 ## [1.0.0] - 2026-12-27
 - Full v1.0.0 release: Spotify web-session login, blended Home feed, library & synced writes, track matching & Media3 playback, LRCLIB synced lyrics, SponsorBlock, offline WorkManager downloads, Glance widget, Android Auto, listening stats, playlist export/import, Iran/VPN DNS & split proxy, diagnostics, and SHA-256 verified in-app updates.
 

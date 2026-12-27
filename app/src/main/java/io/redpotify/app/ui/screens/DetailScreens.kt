@@ -1,8 +1,10 @@
 package io.redpotify.app.ui.screens
 
 import android.widget.Toast
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -12,28 +14,32 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Shuffle
-import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,8 +47,15 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.redpotify.app.AppContainer
 import io.redpotify.app.R
@@ -57,7 +70,9 @@ import io.redpotify.app.ui.components.MediaShelfCard
 import io.redpotify.app.ui.components.SkeletonListPlaceholder
 import io.redpotify.app.ui.components.StateMessageCard
 import io.redpotify.app.ui.components.TrackRow
+import io.redpotify.app.ui.components.rememberCoverAccentColor
 import io.redpotify.app.ui.theme.BidiText
+import io.redpotify.app.ui.theme.RedpotifyCrimson
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -71,13 +86,30 @@ fun PlaylistDetailScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var tracks by remember { mutableStateOf<List<SpotifyTrack>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
+    val playerState by container.playerController.uiState.collectAsState()
+    var tracks by remember(playlist?.id) { mutableStateOf<List<SpotifyTrack>>(emptyList()) }
+    var loading by remember(playlist?.id) { mutableStateOf(true) }
+    var refreshing by remember(playlist?.id) { mutableStateOf(false) }
+    var errorMsg by remember(playlist?.id) { mutableStateOf<String?>(null) }
 
-    fun load() {
+    fun load(isPull: Boolean = false) {
         scope.launch {
-            loading = true
+            if (!isPull && tracks.isEmpty()) {
+                val cached = if (playlist == null) {
+                    container.repository.loadCachedLikedSongs()
+                } else {
+                    container.repository.loadCachedPlaylistTracks(playlist.id)
+                }
+                if (cached.isNotEmpty()) {
+                    tracks = cached
+                    loading = false
+                    refreshing = true
+                } else {
+                    loading = true
+                }
+            } else if (isPull) {
+                refreshing = true
+            }
             errorMsg = null
             val res = if (playlist == null) {
                 container.repository.fetchLikedSongs(0, 50)
@@ -85,69 +117,164 @@ fun PlaylistDetailScreen(
                 container.repository.fetchPlaylistTracks(playlist.id)
             }
             res.onSuccess { tracks = it }
-                .onFailure { errorMsg = it.message ?: "Failed to load tracks" }
+                .onFailure { if (tracks.isEmpty()) errorMsg = it.message ?: "Failed to load tracks" }
             loading = false
+            refreshing = false
         }
     }
 
-    LaunchedEffect(playlist?.id) { load() }
+    LaunchedEffect(playlist?.id) { load(isPull = false) }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text(playlist?.name ?: stringResource(R.string.liked_songs), maxLines = 1) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
-                    }
-                }
-            )
-        }
-    ) { padding ->
+    val surfaceBg = MaterialTheme.colorScheme.background
+    val heroAccent = rememberCoverAccentColor(
+        coverUrl = playlist?.coverUrl ?: tracks.firstOrNull()?.coverUrl,
+        fallback = if (playlist == null) RedpotifyCrimson else Color(0xFF4E1117)
+    )
+    val heroTop = lerp(surfaceBg, heroAccent, 0.65f)
+    val heroMid = lerp(surfaceBg, heroAccent, 0.25f)
+
+    PullToRefreshBox(
+        isRefreshing = refreshing && tracks.isNotEmpty(),
+        onRefresh = { load(isPull = true) },
+        modifier = Modifier
+            .fillMaxSize()
+            .background(surfaceBg)
+    ) {
         LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding),
-            contentPadding = PaddingValues(bottom = 120.dp)
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 160.dp)
         ) {
+            // Spotify-style full-bleed cover-tinted hero header
             item {
-                Column(
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(16.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                        .background(Brush.verticalGradient(listOf(heroTop, heroMid, surfaceBg)))
+                        .statusBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
                 ) {
-                    CoverArt(url = playlist?.coverUrl, contentDescription = playlist?.name, size = 180.dp)
-                    BidiText(
-                        text = playlist?.name ?: stringResource(R.string.liked_songs),
-                        style = MaterialTheme.typography.headlineSmall
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        IconButton(
+                            onClick = onBack,
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.32f))
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
+                        }
+
+                        Box(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (playlist == null) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(196.dp)
+                                        .shadow(18.dp, RoundedCornerShape(12.dp))
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(Brush.linearGradient(listOf(RedpotifyCrimson, Color(0xFF42080B)))),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Rounded.Favorite, contentDescription = null, tint = Color.White, modifier = Modifier.size(72.dp))
+                                }
+                            } else {
+                                CoverArt(
+                                    url = playlist.coverUrl,
+                                    contentDescription = playlist.name,
+                                    size = 196.dp,
+                                    cornerRadius = 12.dp,
+                                    modifier = Modifier.shadow(18.dp, RoundedCornerShape(12.dp), clip = false)
+                                )
+                            }
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            BidiText(
+                                text = playlist?.name ?: stringResource(R.string.liked_songs),
+                                style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
+                                maxLines = 2,
+                                fillWidth = true
+                            )
+                            if (!playlist?.description.isNullOrBlank()) {
+                                Text(
+                                    text = playlist!!.description,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            val metaText = buildString {
+                                if (playlist != null) {
+                                    append(playlist.owner)
+                                    append(" • ")
+                                }
+                                append("${tracks.size.takeIf { it > 0 } ?: playlist?.trackCount ?: 0} songs")
+                            }
+                            Text(
+                                text = metaText,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        // Spotify Action Row: Shuffle on start, Large Circular Crimson Play FAB on end
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .clickable(enabled = tracks.isNotEmpty()) { onPlayTracks(tracks, 0, true) }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Shuffle, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Text("Shuffle", style = MaterialTheme.typography.labelLarge)
+                                }
+                            }
+
+                            Surface(
+                                shape = CircleShape,
+                                color = if (tracks.isNotEmpty()) RedpotifyCrimson else MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .size(54.dp)
+                                    .shadow(8.dp, CircleShape)
+                                    .clip(CircleShape)
+                                    .clickable(enabled = tracks.isNotEmpty()) { onPlayTracks(tracks, 0, false) }
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        Icons.Rounded.PlayArrow,
+                                        contentDescription = "Play",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(32.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (refreshing && tracks.isNotEmpty()) {
+                item {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth().height(2.dp),
+                        color = RedpotifyCrimson
                     )
-                    if (!playlist?.description.isNullOrBlank()) {
-                        Text(
-                            playlist!!.description,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Button(
-                            enabled = tracks.isNotEmpty(),
-                            onClick = { onPlayTracks(tracks, 0, false) }
-                        ) {
-                            Icon(Icons.Rounded.PlayArrow, contentDescription = null)
-                            Spacer(Modifier.size(4.dp))
-                            Text("Play")
-                        }
-                        OutlinedButton(
-                            enabled = tracks.isNotEmpty(),
-                            onClick = { onPlayTracks(tracks, 0, true) }
-                        ) {
-                            Icon(Icons.Rounded.Shuffle, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.size(6.dp))
-                            Text("Shuffle")
-                        }
-                    }
                 }
             }
 
@@ -158,7 +285,7 @@ fun PlaylistDetailScreen(
                         title = "Couldn't load tracks",
                         subtitle = errorMsg.orEmpty(),
                         actionLabel = stringResource(R.string.retry),
-                        onAction = { load() }
+                        onAction = { load(isPull = false) }
                     )
                 }
                 tracks.isEmpty() -> item {
@@ -166,9 +293,13 @@ fun PlaylistDetailScreen(
                 }
                 else -> {
                     itemsIndexed(tracks, key = { idx, t -> "${t.id}_$idx" }) { index, track ->
+                        val isCurrent = playerState.currentTrack?.id == track.id
                         Column {
                             TrackRow(
                                 track = track,
+                                isPlaying = isCurrent,
+                                isLoading = isCurrent && (playerState.isLoading || playerState.isBuffering),
+                                trackNumber = index + 1,
                                 onClick = { onPlayTracks(tracks, index, false) },
                                 onToggleLike = {
                                     val newLike = !track.isLiked
@@ -182,7 +313,6 @@ fun PlaylistDetailScreen(
                                                 }
                                             }
                                             .onFailure { err ->
-                                                // Never fake success on write failure!
                                                 Toast.makeText(context, err.message ?: "Spotify sync failed", Toast.LENGTH_LONG).show()
                                             }
                                     }
@@ -262,7 +392,6 @@ fun PlaylistDetailScreen(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AlbumDetailScreen(
     container: AppContainer,
@@ -271,62 +400,135 @@ fun AlbumDetailScreen(
     onPlayTracks: (List<SpotifyTrack>, Int, Boolean) -> Unit,
     onTrackMore: (SpotifyTrack) -> Unit
 ) {
-    val scope = rememberCoroutineScope()
-    var tracks by remember { mutableStateOf<List<SpotifyTrack>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
+    val playerState by container.playerController.uiState.collectAsState()
+    var tracks by remember(album.id) { mutableStateOf<List<SpotifyTrack>>(emptyList()) }
+    var loading by remember(album.id) { mutableStateOf(true) }
+    var refreshing by remember(album.id) { mutableStateOf(false) }
+    var errorMsg by remember(album.id) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(album.id) {
-        loading = true
+        val cached = container.repository.loadCachedAlbumTracks(album.id)
+        if (cached.isNotEmpty()) {
+            tracks = cached
+            loading = false
+            refreshing = true
+        } else {
+            loading = true
+        }
         errorMsg = null
         container.repository.fetchAlbumTracks(album.id, album.name, album.artist, album.coverUrl)
             .onSuccess { tracks = it }
-            .onFailure { errorMsg = it.message ?: "Failed to load album" }
+            .onFailure { if (tracks.isEmpty()) errorMsg = it.message ?: "Failed to load album" }
         loading = false
+        refreshing = false
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text(album.name, maxLines = 1) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
-                    }
-                }
-            )
-        }
-    ) { padding ->
+    val surfaceBg = MaterialTheme.colorScheme.background
+    val accent = rememberCoverAccentColor(album.coverUrl, fallback = Color(0xFF421114))
+    val heroTop = lerp(surfaceBg, accent, 0.65f)
+    val heroMid = lerp(surfaceBg, accent, 0.24f)
+
+    Box(Modifier.fillMaxSize().background(surfaceBg)) {
         LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(padding),
-            contentPadding = PaddingValues(bottom = 120.dp)
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 160.dp)
         ) {
             item {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(16.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Brush.verticalGradient(listOf(heroTop, heroMid, surfaceBg)))
+                        .statusBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
                 ) {
-                    CoverArt(url = album.coverUrl, contentDescription = album.name, size = 180.dp)
-                    BidiText(text = album.name, style = MaterialTheme.typography.headlineSmall)
-                    Text(
-                        "${album.artist} ${album.releaseDate}".trim(),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Button(enabled = tracks.isNotEmpty(), onClick = { onPlayTracks(tracks, 0, false) }) {
-                        Icon(Icons.Rounded.PlayArrow, contentDescription = null)
-                        Spacer(Modifier.size(4.dp))
-                        Text("Play Album")
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        IconButton(
+                            onClick = onBack,
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.32f))
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
+                        }
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            CoverArt(
+                                url = album.coverUrl,
+                                contentDescription = album.name,
+                                size = 196.dp,
+                                cornerRadius = 12.dp,
+                                modifier = Modifier.shadow(18.dp, RoundedCornerShape(12.dp), clip = false)
+                            )
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            BidiText(
+                                text = album.name,
+                                style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
+                                maxLines = 2,
+                                fillWidth = true
+                            )
+                            Text(
+                                text = "${album.artist} ${if (album.releaseDate.isNotBlank()) "• ${album.releaseDate}" else ""}".trim(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .clickable(enabled = tracks.isNotEmpty()) { onPlayTracks(tracks, 0, true) }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Shuffle, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Text("Shuffle", style = MaterialTheme.typography.labelLarge)
+                                }
+                            }
+                            Surface(
+                                shape = CircleShape,
+                                color = if (tracks.isNotEmpty()) RedpotifyCrimson else MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .size(54.dp)
+                                    .shadow(8.dp, CircleShape)
+                                    .clip(CircleShape)
+                                    .clickable(enabled = tracks.isNotEmpty()) { onPlayTracks(tracks, 0, false) }
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Rounded.PlayArrow, contentDescription = "Play", tint = Color.White, modifier = Modifier.size(32.dp))
+                                }
+                            }
+                        }
                     }
+                }
+            }
+            if (refreshing) {
+                item {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(2.dp), color = RedpotifyCrimson)
                 }
             }
             when {
                 loading -> item { SkeletonListPlaceholder(rows = 6) }
                 errorMsg != null -> item { StateMessageCard("Error", errorMsg.orEmpty()) }
                 else -> itemsIndexed(tracks, key = { idx, t -> "${t.id}_$idx" }) { idx, track ->
+                    val isCurrent = playerState.currentTrack?.id == track.id
                     TrackRow(
                         track = track,
+                        isPlaying = isCurrent,
+                        isLoading = isCurrent && (playerState.isLoading || playerState.isBuffering),
+                        trackNumber = idx + 1,
                         onClick = { onPlayTracks(tracks, idx, false) },
                         onMoreClick = { onTrackMore(track) }
                     )
@@ -336,7 +538,6 @@ fun AlbumDetailScreen(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ArtistDetailScreen(
     container: AppContainer,
@@ -347,9 +548,10 @@ fun ArtistDetailScreen(
     onOpenArtist: (SpotifyArtist) -> Unit,
     onTrackMore: (SpotifyTrack) -> Unit
 ) {
-    var overview by remember { mutableStateOf<ArtistOverview?>(null) }
-    var loading by remember { mutableStateOf(true) }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
+    val playerState by container.playerController.uiState.collectAsState()
+    var overview by remember(artist.id) { mutableStateOf<ArtistOverview?>(null) }
+    var loading by remember(artist.id) { mutableStateOf(true) }
+    var errorMsg by remember(artist.id) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(artist.id) {
         loading = true
@@ -360,87 +562,144 @@ fun ArtistDetailScreen(
         loading = false
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text(overview?.artist?.name ?: artist.name, maxLines = 1) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
-                    }
-                }
-            )
-        }
-    ) { padding ->
+    val surfaceBg = MaterialTheme.colorScheme.background
+    val coverUrl = overview?.artist?.coverUrl ?: artist.coverUrl
+    val accent = rememberCoverAccentColor(coverUrl, fallback = Color(0xFF4A1218))
+    val heroTop = lerp(surfaceBg, accent, 0.65f)
+    val heroMid = lerp(surfaceBg, accent, 0.25f)
+
+    Box(Modifier.fillMaxSize().background(surfaceBg)) {
         LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(padding),
-            contentPadding = PaddingValues(bottom = 120.dp)
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 160.dp)
         ) {
             item {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(16.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Brush.verticalGradient(listOf(heroTop, heroMid, surfaceBg)))
+                        .statusBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
                 ) {
-                    CoverArt(
-                        url = overview?.artist?.coverUrl ?: artist.coverUrl,
-                        contentDescription = artist.name,
-                        size = 140.dp,
-                        circular = true
-                    )
-                    BidiText(text = overview?.artist?.name ?: artist.name, style = MaterialTheme.typography.headlineSmall)
-                    val topTracks = overview?.topTracks.orEmpty()
-                    if (topTracks.isNotEmpty()) {
-                        Button(onClick = { onPlayTracks(topTracks, 0, false) }) {
-                            Icon(Icons.Rounded.PlayArrow, contentDescription = null)
-                            Spacer(Modifier.size(4.dp))
-                            Text("Play Top Tracks")
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        IconButton(
+                            onClick = onBack,
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.32f))
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
+                        }
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            CoverArt(
+                                url = coverUrl,
+                                contentDescription = artist.name,
+                                size = 164.dp,
+                                circular = true,
+                                modifier = Modifier.shadow(16.dp, CircleShape, clip = false)
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    text = "ARTIST",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = RedpotifyCrimson
+                                )
+                                BidiText(
+                                    text = overview?.artist?.name ?: artist.name,
+                                    style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
+                                    maxLines = 2,
+                                    fillWidth = true
+                                )
+                            }
+                            val topTracks = overview?.topTracks.orEmpty()
+                            if (topTracks.isNotEmpty()) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = RedpotifyCrimson,
+                                    modifier = Modifier
+                                        .size(54.dp)
+                                        .shadow(8.dp, CircleShape)
+                                        .clip(CircleShape)
+                                        .clickable { onPlayTracks(topTracks, 0, false) }
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(Icons.Rounded.PlayArrow, contentDescription = "Play", tint = Color.White, modifier = Modifier.size(32.dp))
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
+
             when {
                 loading -> item { SkeletonListPlaceholder(rows = 6) }
                 errorMsg != null -> item { StateMessageCard("Error", errorMsg.orEmpty()) }
                 else -> {
-                    val ov = overview ?: return@LazyColumn
-                    if (ov.topTracks.isNotEmpty()) {
+                    val data = overview ?: return@LazyColumn
+                    if (data.topTracks.isNotEmpty()) {
                         item {
-                            Text("Popular", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(16.dp))
+                            Text(
+                                "Popular",
+                                style = MaterialTheme.typography.titleLarge,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                            )
                         }
-                        itemsIndexed(ov.topTracks, key = { i, t -> "top_${t.id}_$i" }) { idx, track ->
+                        itemsIndexed(data.topTracks.take(10), key = { idx, t -> "at_${t.id}_$idx" }) { idx, tr ->
+                            val isCurrent = playerState.currentTrack?.id == tr.id
                             TrackRow(
-                                track = track,
-                                onClick = { onPlayTracks(ov.topTracks, idx, false) },
-                                onMoreClick = { onTrackMore(track) }
+                                track = tr,
+                                isPlaying = isCurrent,
+                                isLoading = isCurrent && (playerState.isLoading || playerState.isBuffering),
+                                trackNumber = idx + 1,
+                                onClick = { onPlayTracks(data.topTracks, idx, false) },
+                                onMoreClick = { onTrackMore(tr) }
                             )
                         }
                     }
-                    if (ov.albums.isNotEmpty()) {
+                    if (data.albums.isNotEmpty()) {
                         item {
-                            Text("Albums", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(16.dp))
+                            Text(
+                                "Discography",
+                                style = MaterialTheme.typography.titleLarge,
+                                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 8.dp)
+                            )
                             LazyRow(
-                                contentPadding = PaddingValues(horizontal = 16.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                contentPadding = PaddingValues(horizontal = 12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                items(ov.albums, key = { it.id }) { al ->
+                                items(data.albums, key = { it.id }) { al ->
                                     MediaShelfCard(
-                                        card = HomeCard(al.id, "album", al.name, al.releaseDate, al.coverUrl, "ALBUM"),
+                                        card = HomeCard(al.id, "album", al.name, al.releaseDate.ifBlank { al.artist }, al.coverUrl, "ALBUM"),
                                         onClick = { onOpenAlbum(al) }
                                     )
                                 }
                             }
                         }
                     }
-                    if (ov.relatedArtists.isNotEmpty()) {
+                    if (data.relatedArtists.isNotEmpty()) {
                         item {
-                            Spacer(Modifier.height(8.dp))
-                            Text("Fans also like", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(16.dp))
+                            Text(
+                                "Fans Also Like",
+                                style = MaterialTheme.typography.titleLarge,
+                                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 8.dp)
+                            )
                             LazyRow(
-                                contentPadding = PaddingValues(horizontal = 16.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                contentPadding = PaddingValues(horizontal = 12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                items(ov.relatedArtists, key = { it.id }) { rel ->
+                                items(data.relatedArtists, key = { it.id }) { rel ->
                                     MediaShelfCard(
                                         card = HomeCard(rel.id, "artist", rel.name, "Artist", rel.coverUrl),
                                         onClick = { onOpenArtist(rel) }

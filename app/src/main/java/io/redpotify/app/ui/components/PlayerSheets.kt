@@ -1,15 +1,17 @@
 package io.redpotify.app.ui.components
 
-import android.graphics.drawable.BitmapDrawable
 import android.widget.Toast
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,12 +23,15 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
@@ -38,6 +43,7 @@ import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.FindReplace
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -49,6 +55,7 @@ import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -57,7 +64,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -77,13 +83,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.palette.graphics.Palette
 import coil3.ImageLoader
@@ -94,6 +103,7 @@ import coil3.toBitmap
 import io.redpotify.app.AppContainer
 import io.redpotify.app.R
 import io.redpotify.app.data.lyrics.LrclibClient
+import io.redpotify.app.data.youtube.YouTubeAuthHelper
 import io.redpotify.app.domain.model.AppSettings
 import io.redpotify.app.domain.model.AudioCandidate
 import io.redpotify.app.domain.model.SpotifyPlaylist
@@ -112,7 +122,7 @@ import java.util.concurrent.ConcurrentHashMap
 private val paletteColorCache = ConcurrentHashMap<String, Color>()
 
 @Composable
-fun rememberCoverAccentColor(coverUrl: String?, fallback: Color = Color(0xFF42080B)): Color {
+fun rememberCoverAccentColor(coverUrl: String?, fallback: Color = Color(0xFF561015)): Color {
     val context = LocalContext.current
     var target by remember(coverUrl) { mutableStateOf(coverUrl?.let { paletteColorCache[it] } ?: fallback) }
 
@@ -138,7 +148,7 @@ fun rememberCoverAccentColor(coverUrl: String?, fallback: Color = Color(0xFF4208
                 val pal = Palette.from(bmp).generate()
                 val rgb = pal.getDarkVibrantColor(
                     pal.getVibrantColor(
-                        pal.getDarkMutedColor(pal.getDominantColor(0xFF42080B.toInt()))
+                        pal.getDarkMutedColor(pal.getDominantColor(0xFF561015.toInt()))
                     )
                 )
                 Color(rgb)
@@ -150,28 +160,40 @@ fun rememberCoverAccentColor(coverUrl: String?, fallback: Color = Color(0xFF4208
         }
     }
 
-    val animated by animateColorAsState(targetValue = target, animationSpec = tween(450), label = "coverAccent")
+    val animated by animateColorAsState(targetValue = target, animationSpec = tween(420), label = "coverAccent")
     return animated
 }
 
+/**
+ * 100% opaque Spotify-style floating MiniPlayer bar.
+ * Shown persistently across BOTH main tabs and detail screens (playlists, albums, artists, genres).
+ */
 @Composable
 fun MiniPlayerBar(
-    controller: PlayerController,
+    container: AppContainer,
     onOpenFullPlayer: () -> Unit,
+    onOpenYouTubeLogin: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val controller = container.playerController
     val state by controller.uiState.collectAsState()
     val posMs by controller.positionMs.collectAsState()
     val track = state.currentTrack ?: return
-    val accent = rememberCoverAccentColor(track.coverUrl, fallback = Color(0xFF281214))
+    val accent = rememberCoverAccentColor(track.coverUrl, fallback = Color(0xFF421114))
+    // 100% opaque blended surface (never translucent/bleed-through)
+    val solidSurface = lerp(Color(0xFF1A1A20), accent, 0.44f)
     val progress = if (state.durationMs > 0L) (posMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f) else 0f
     var dragAccum by remember { mutableFloatStateOf(0f) }
+    val needsYtAuth = YouTubeAuthHelper.isSignInRequiredError(state.errorMessage)
 
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 8.dp, vertical = 4.dp)
-            .clip(RoundedCornerShape(14.dp))
+            .shadow(elevation = 10.dp, shape = RoundedCornerShape(12.dp), clip = false)
+            .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onOpenFullPlayer)
             .pointerInput(track.id) {
                 detectHorizontalDragGestures(
@@ -184,68 +206,123 @@ fun MiniPlayerBar(
                     }
                 )
             },
-        color = accent.copy(alpha = 0.85f),
-        tonalElevation = 6.dp
+        color = solidSurface,
+        shape = RoundedCornerShape(12.dp)
     ) {
         Column {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                    .padding(start = 8.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                CoverArt(url = track.coverUrl, contentDescription = track.name, size = 44.dp)
+                CoverArt(url = track.coverUrl, contentDescription = track.name, size = 44.dp, cornerRadius = 7.dp)
                 Column(Modifier.weight(1f)) {
                     BidiText(
                         text = track.name,
-                        style = MaterialTheme.typography.titleSmall,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                         color = Color.White,
                         fillWidth = true
                     )
+                    val subtitle = when {
+                        state.errorMessage != null -> state.errorMessage!!
+                        state.isLoading -> "Loading audio…"
+                        else -> track.artistDisplay
+                    }
                     BidiText(
-                        text = state.errorMessage ?: track.artistDisplay,
+                        text = subtitle,
                         style = MaterialTheme.typography.bodySmall,
-                        color = Color.White.copy(alpha = 0.78f),
+                        color = if (state.errorMessage != null) Color(0xFFFFB4AB) else Color.White.copy(alpha = 0.78f),
                         fillWidth = true
                     )
                 }
-                if (state.isLoading || state.isBuffering) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(22.dp),
-                        strokeWidth = 2.dp,
-                        color = Color.White
-                    )
+                if (needsYtAuth) {
+                    Surface(
+                        color = RedpotifyCrimson,
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable(onClick = onOpenYouTubeLogin)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(Icons.Rounded.Login, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                            Text("YouTube", style = MaterialTheme.typography.labelSmall, color = Color.White, fontWeight = FontWeight.Bold)
+                        }
+                    }
                 } else {
-                    IconButton(onClick = { controller.togglePlayPause() }, modifier = Modifier.size(38.dp)) {
+                    IconButton(
+                        onClick = {
+                            val nextLike = !track.isLiked
+                            scope.launch {
+                                container.repository.toggleLikeTrack(track, nextLike)
+                                    .onSuccess { controller.updateCurrentTrackLiked(track.id, nextLike) }
+                                    .onFailure { err ->
+                                        Toast.makeText(context, err.message ?: "Like sync failed", Toast.LENGTH_SHORT).show()
+                                    }
+                            }
+                        },
+                        modifier = Modifier.size(34.dp)
+                    ) {
                         Icon(
-                            imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            contentDescription = "Play/Pause",
-                            tint = Color.White
+                            imageVector = if (track.isLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                            contentDescription = "Like",
+                            tint = if (track.isLiked) RedpotifyCrimson else Color.White.copy(alpha = 0.85f),
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 }
-                IconButton(onClick = { controller.skipNext() }, modifier = Modifier.size(36.dp)) {
-                    Icon(Icons.Rounded.SkipNext, contentDescription = "Next", tint = Color.White)
+
+                if (state.isLoading || state.isBuffering) {
+                    Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.White
+                        )
+                    }
+                } else {
+                    IconButton(onClick = { controller.togglePlayPause() }, modifier = Modifier.size(36.dp)) {
+                        Icon(
+                            imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = "Play/Pause",
+                            tint = Color.White,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
                 }
             }
             LinearProgressIndicator(
                 progress = { progress },
-                modifier = Modifier.fillMaxWidth().height(2.5.dp),
-                color = RedpotifyCrimson,
-                trackColor = Color.White.copy(alpha = 0.2f)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp)
+                    .height(2.dp)
+                    .clip(RoundedCornerShape(1.dp)),
+                color = Color.White,
+                trackColor = Color.White.copy(alpha = 0.22f)
             )
+            Spacer(Modifier.height(2.dp))
         }
     }
 }
 
+/**
+ * 100% SOLID OPAQUE Spotify-grade Full-Screen Player Overlay.
+ * Never transparent: backed by an opaque Obsidian Surface and alpha=1.0 cover-blended gradient.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FullPlayerOverlay(
     container: AppContainer,
     onClose: () -> Unit,
     onOpenAddToPlaylist: (SpotifyTrack) -> Unit,
-    onDownloadTrack: (SpotifyTrack) -> Unit
+    onDownloadTrack: (SpotifyTrack) -> Unit,
+    onOpenYouTubeLogin: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -253,7 +330,11 @@ fun FullPlayerOverlay(
     val state by controller.uiState.collectAsState()
     val posMs by controller.positionMs.collectAsState()
     val track = state.currentTrack ?: return
-    val accent = rememberCoverAccentColor(track.coverUrl, fallback = Color(0xFF42080B))
+    val accent = rememberCoverAccentColor(track.coverUrl, fallback = Color(0xFF561015))
+
+    // 100% opaque gradient colors derived via lerp (every stop has alpha = 1.0f!)
+    val topColor = lerp(ObsidianBg, accent, 0.62f)
+    val midColor = lerp(ObsidianBg, accent, 0.24f)
 
     var showLyrics by remember { mutableStateOf(false) }
     var showQueue by remember { mutableStateOf(false) }
@@ -264,252 +345,435 @@ fun FullPlayerOverlay(
     var draggingSlider by remember { mutableStateOf(false) }
     var sliderValue by remember { mutableFloatStateOf(0f) }
     val displayPosMs = if (draggingSlider) (sliderValue * durationMs).toLong() else posMs
+    var verticalDragAccum by remember { mutableFloatStateOf(0f) }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(accent.copy(alpha = 0.92f), ObsidianBg, ObsidianBg)
-                )
-            )
-            .statusBarsPadding()
-            .navigationBarsPadding()
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = ObsidianBg
     ) {
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 20.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.SpaceBetween
-        ) {
-            // Top bar
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                IconButton(onClick = onClose) {
-                    Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Minimize", tint = Color.White, modifier = Modifier.size(30.dp))
-                }
-                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = if (state.isOfflinePlayback) "OFFLINE" else "PLAYING FROM REDPOTIFY",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color.White.copy(alpha = 0.7f)
+                .background(
+                    Brush.verticalGradient(
+                        0.0f to topColor,
+                        0.48f to midColor,
+                        1.0f to ObsidianBg
                     )
-                    state.matchedSourceLabel?.let { label ->
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.55f),
-                            maxLines = 1
+                )
+                .statusBarsPadding()
+                .navigationBarsPadding()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 22.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // Drag handle & Top bar (swipe down to minimize)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .pointerInput(Unit) {
+                            detectVerticalDragGestures(
+                                onDragStart = { verticalDragAccum = 0f },
+                                onVerticalDrag = { _, dragAmount -> verticalDragAccum += dragAmount },
+                                onDragEnd = {
+                                    if (verticalDragAccum > 120f) onClose()
+                                    verticalDragAccum = 0f
+                                }
+                            )
+                        },
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .padding(top = 4.dp, bottom = 2.dp)
+                            .width(38.dp)
+                            .height(4.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.28f))
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        IconButton(onClick = onClose) {
+                            Icon(
+                                Icons.Rounded.KeyboardArrowDown,
+                                contentDescription = "Minimize",
+                                tint = Color.White,
+                                modifier = Modifier.size(30.dp)
+                            )
+                        }
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = if (state.isOfflinePlayback) "PLAYING OFFLINE" else "PLAYING FROM REDPOTIFY",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White.copy(alpha = 0.72f)
+                            )
+                            state.matchedSourceLabel?.let { label ->
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White.copy(alpha = 0.56f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        IconButton(onClick = { showWrongSong = true }) {
+                            Icon(
+                                Icons.Rounded.FindReplace,
+                                contentDescription = stringResource(R.string.wrong_song),
+                                tint = Color.White
+                            )
+                        }
+                    }
+                }
+
+                if (showLyrics) {
+                    LyricsPanel(
+                        lyrics = state.lyrics,
+                        loading = state.lyricsLoading,
+                        positionMs = posMs,
+                        onSeek = { controller.seekTo(it) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(340.dp)
+                    )
+                } else {
+                    // Iconic Spotify-style crisp rounded Cover Art with soft shadow
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp)
+                            .pointerInput(track.id) {
+                                detectHorizontalDragGestures(
+                                    onDragStart = { verticalDragAccum = 0f },
+                                    onHorizontalDrag = { _, delta -> verticalDragAccum += delta },
+                                    onDragEnd = {
+                                        if (verticalDragAccum < -110f) controller.skipNext()
+                                        else if (verticalDragAccum > 110f) controller.skipPrevious()
+                                        verticalDragAccum = 0f
+                                    }
+                                )
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        AsyncImage(
+                            model = track.coverUrl,
+                            contentDescription = track.name,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth(0.92f)
+                                .aspectRatio(1f)
+                                .shadow(elevation = 22.dp, shape = RoundedCornerShape(14.dp), clip = false)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color(0xFF1C1C22))
                         )
                     }
                 }
-                IconButton(onClick = { showWrongSong = true }) {
-                    Icon(Icons.Rounded.FindReplace, contentDescription = stringResource(R.string.wrong_song), tint = Color.White)
-                }
-            }
 
-            if (showLyrics) {
-                // Synced / Plain LRCLIB Lyrics panel
-                LyricsPanel(
-                    lyrics = state.lyrics,
-                    loading = state.lyricsLoading,
-                    positionMs = posMs,
-                    onSeek = { controller.seekTo(it) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                        .padding(vertical = 8.dp)
-                )
-            } else {
-                // Album Art
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                        .padding(vertical = 12.dp),
-                    contentAlignment = Alignment.Center
+                // Track Info + Like + Add to Playlist
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    AsyncImage(
-                        model = track.coverUrl,
-                        contentDescription = track.name,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxWidth(0.88f)
-                            .aspectRatio(1f)
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(Color.White.copy(alpha = 0.08f))
-                    )
+                    Column(Modifier.weight(1f)) {
+                        BidiText(
+                            text = track.name,
+                            style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                            color = Color.White,
+                            maxLines = 1,
+                            fillWidth = true
+                        )
+                        BidiText(
+                            text = track.artistDisplay,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = Color.White.copy(alpha = 0.78f),
+                            maxLines = 1,
+                            fillWidth = true
+                        )
+                    }
+                    IconButton(onClick = { onOpenAddToPlaylist(track) }) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.PlaylistAdd,
+                            contentDescription = "Add to playlist",
+                            tint = Color.White.copy(alpha = 0.9f)
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            val nextLike = !track.isLiked
+                            scope.launch {
+                                container.repository.toggleLikeTrack(track, nextLike)
+                                    .onSuccess { controller.updateCurrentTrackLiked(track.id, nextLike) }
+                                    .onFailure { err ->
+                                        Toast.makeText(context, err.message ?: "Like sync failed", Toast.LENGTH_LONG).show()
+                                    }
+                            }
+                        }
+                    ) {
+                        Icon(
+                            imageVector = if (track.isLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                            contentDescription = "Like",
+                            tint = if (track.isLiked) RedpotifyCrimson else Color.White,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
                 }
-            }
 
-            // Track Info + Like + Add to Playlist
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(Modifier.weight(1f)) {
-                    BidiText(
-                        text = track.name,
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = Color.White,
-                        maxLines = 1,
-                        fillWidth = true
-                    )
-                    BidiText(
-                        text = track.artistDisplay,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color.White.copy(alpha = 0.78f),
-                        maxLines = 1,
-                        fillWidth = true
-                    )
-                }
-                IconButton(onClick = { onOpenAddToPlaylist(track) }) {
-                    Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = "Add to playlist", tint = Color.White)
-                }
-                IconButton(
-                    onClick = {
-                        val nextLike = !track.isLiked
-                        scope.launch {
-                            container.repository.toggleLikeTrack(track, nextLike)
-                                .onSuccess { controller.updateCurrentTrackLiked(track.id, nextLike) }
-                                .onFailure { err ->
-                                    Toast.makeText(context, err.message ?: "Like sync failed", Toast.LENGTH_LONG).show()
+                // Actionable Error Card (includes instant YouTube Sign-In CTA when bot-check hits!)
+                state.errorMessage?.let { err ->
+                    val needsYtAuth = YouTubeAuthHelper.isSignInRequiredError(err)
+                    Surface(
+                        color = Color(0xFF2B1215),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = err,
+                                color = Color(0xFFFFB4AB),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (needsYtAuth) {
+                                    Button(
+                                        onClick = {
+                                            onClose()
+                                            onOpenYouTubeLogin()
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = RedpotifyCrimson, contentColor = Color.White),
+                                        shape = RoundedCornerShape(50),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Rounded.Login, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(stringResource(R.string.youtube_signin_cta), maxLines = 1)
+                                    }
                                 }
+                                TextButton(onClick = { controller.retryCurrent(forceRefreshStream = true) }) {
+                                    Text(stringResource(R.string.retry), color = Color.White, fontWeight = FontWeight.Bold)
+                                }
+                            }
                         }
                     }
-                ) {
-                    Icon(
-                        imageVector = if (track.isLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                        contentDescription = "Like",
-                        tint = if (track.isLiked) RedpotifyCrimson else Color.White
-                    )
                 }
-            }
 
-            // Error or SponsorBlock skip banner
-            state.errorMessage?.let { err ->
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(err, color = Color(0xFFFF8A80), style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                    TextButton(onClick = { controller.retryCurrent(forceRefreshStream = true) }) {
-                        Text(stringResource(R.string.retry), color = Color.White)
+                state.lastSkippedCategory?.let { cat ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "SponsorBlock skipped $cat",
+                            color = Color.White.copy(alpha = 0.75f),
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                        TextButton(onClick = { controller.undoSponsorSkip() }) {
+                            Text("Undo", color = RedpotifyCrimson)
+                        }
                     }
                 }
-            }
-            state.lastSkippedCategory?.let { cat ->
+
+                // Sleek Spotify-style Seekbar
+                Column(Modifier.fillMaxWidth()) {
+                    Slider(
+                        value = if (draggingSlider) sliderValue else (posMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f),
+                        onValueChange = {
+                            draggingSlider = true
+                            sliderValue = it
+                        },
+                        onValueChangeFinished = {
+                            draggingSlider = false
+                            controller.seekTo((sliderValue * durationMs).toLong())
+                        },
+                        colors = SliderDefaults.colors(
+                            thumbColor = Color.White,
+                            activeTrackColor = Color.White,
+                            inactiveTrackColor = Color.White.copy(alpha = 0.24f)
+                        )
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(
+                            BidiUtils.formatDurationMs(displayPosMs),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.7f)
+                        )
+                        Text(
+                            BidiUtils.formatDurationMs(durationMs),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.7f)
+                        )
+                    }
+                }
+
+                // Flagship Transport Controls (Iconic White Hero Play Button + Crimson Active States)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("SponsorBlock skipped $cat", color = Color.White.copy(alpha = 0.75f), style = MaterialTheme.typography.labelSmall)
-                    TextButton(onClick = { controller.undoSponsorSkip() }) {
-                        Text("Undo", color = RedpotifyCrimson)
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        IconButton(onClick = { controller.toggleShuffle() }) {
+                            Icon(
+                                Icons.Rounded.Shuffle,
+                                contentDescription = "Shuffle",
+                                tint = if (state.queue.shuffleEnabled) RedpotifyCrimson else Color.White.copy(alpha = 0.76f)
+                            )
+                        }
+                        if (state.queue.shuffleEnabled) {
+                            Box(Modifier.size(4.dp).clip(CircleShape).background(RedpotifyCrimson))
+                        }
+                    }
+                    IconButton(onClick = { controller.skipPrevious() }) {
+                        Icon(Icons.Rounded.SkipPrevious, contentDescription = "Previous", tint = Color.White, modifier = Modifier.size(38.dp))
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(68.dp)
+                            .shadow(10.dp, CircleShape)
+                            .clip(CircleShape)
+                            .background(Color.White)
+                            .clickable { controller.togglePlayPause() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (state.isLoading || state.isBuffering) {
+                            CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.8.dp, color = ObsidianBg)
+                        } else {
+                            Icon(
+                                imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = "Play/Pause",
+                                tint = ObsidianBg,
+                                modifier = Modifier.size(38.dp)
+                            )
+                        }
+                    }
+                    IconButton(onClick = { controller.skipNext() }) {
+                        Icon(Icons.Rounded.SkipNext, contentDescription = "Next", tint = Color.White, modifier = Modifier.size(38.dp))
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        IconButton(onClick = { controller.cycleRepeatMode() }) {
+                            val icon = if (state.queue.repeatMode == RepeatMode.ONE) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat
+                            val tint = if (state.queue.repeatMode != RepeatMode.OFF) RedpotifyCrimson else Color.White.copy(alpha = 0.76f)
+                            Icon(icon, contentDescription = "Repeat", tint = tint)
+                        }
+                        if (state.queue.repeatMode != RepeatMode.OFF) {
+                            Box(Modifier.size(4.dp).clip(CircleShape).background(RedpotifyCrimson))
+                        }
                     }
                 }
-            }
 
-            // Seekbar
-            Column(Modifier.fillMaxWidth()) {
-                Slider(
-                    value = if (draggingSlider) sliderValue else (posMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f),
-                    onValueChange = {
-                        draggingSlider = true
-                        sliderValue = it
-                    },
-                    onValueChangeFinished = {
-                        draggingSlider = false
-                        controller.seekTo((sliderValue * durationMs).toLong())
-                    },
-                    colors = SliderDefaults.colors(
-                        thumbColor = Color.White,
-                        activeTrackColor = RedpotifyCrimson,
-                        inactiveTrackColor = Color.White.copy(alpha = 0.25f)
-                    )
-                )
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(BidiUtils.formatDurationMs(displayPosMs), style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.7f))
-                    Text(BidiUtils.formatDurationMs(durationMs), style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.7f))
-                }
-            }
-
-            // Transport Controls
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                IconButton(onClick = { controller.toggleShuffle() }) {
-                    Icon(
-                        Icons.Rounded.Shuffle,
-                        contentDescription = "Shuffle",
-                        tint = if (state.queue.shuffleEnabled) RedpotifyCrimson else Color.White.copy(alpha = 0.7f)
-                    )
-                }
-                IconButton(onClick = { controller.skipPrevious() }) {
-                    Icon(Icons.Rounded.SkipPrevious, contentDescription = "Previous", tint = Color.White, modifier = Modifier.size(36.dp))
-                }
-                Box(
-                    modifier = Modifier
-                        .size(66.dp)
-                        .clip(CircleShape)
-                        .background(RedpotifyCrimson)
-                        .clickable { controller.togglePlayPause() },
-                    contentAlignment = Alignment.Center
+                // Bottom utility bar: Lyrics, EQ/Sleep, Download, Queue
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceAround,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (state.isLoading || state.isBuffering) {
-                        CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp, color = Color.White)
-                    } else {
+                    IconButton(onClick = { showLyrics = !showLyrics }) {
                         Icon(
-                            imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            contentDescription = "Play/Pause",
-                            tint = Color.White,
-                            modifier = Modifier.size(38.dp)
+                            Icons.Rounded.Lyrics,
+                            contentDescription = stringResource(R.string.lyrics),
+                            tint = if (showLyrics) RedpotifyCrimson else Color.White.copy(alpha = 0.82f)
+                        )
+                    }
+                    IconButton(onClick = { showEqSleep = true }) {
+                        Icon(
+                            Icons.Rounded.Equalizer,
+                            contentDescription = "Equalizer & Sleep timer",
+                            tint = if (state.sleepTimerRemainingMs > 0L) RedpotifyCrimson else Color.White.copy(alpha = 0.82f)
+                        )
+                    }
+                    IconButton(onClick = { onDownloadTrack(track) }) {
+                        Icon(Icons.Rounded.Download, contentDescription = "Download offline", tint = Color.White.copy(alpha = 0.82f))
+                    }
+                    IconButton(onClick = { showQueue = true }) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.QueueMusic,
+                            contentDescription = stringResource(R.string.queue),
+                            tint = Color.White.copy(alpha = 0.82f)
                         )
                     }
                 }
-                IconButton(onClick = { controller.skipNext() }) {
-                    Icon(Icons.Rounded.SkipNext, contentDescription = "Next", tint = Color.White, modifier = Modifier.size(36.dp))
-                }
-                IconButton(onClick = { controller.cycleRepeatMode() }) {
-                    val icon = if (state.queue.repeatMode == RepeatMode.ONE) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat
-                    val tint = if (state.queue.repeatMode != RepeatMode.OFF) RedpotifyCrimson else Color.White.copy(alpha = 0.7f)
-                    Icon(icon, contentDescription = "Repeat", tint = tint)
-                }
-            }
 
-            // Bottom utility bar: Lyrics, EQ/Sleep, Download, Queue
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                horizontalArrangement = Arrangement.SpaceAround,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(onClick = { showLyrics = !showLyrics }) {
-                    Icon(
-                        Icons.Rounded.Lyrics,
-                        contentDescription = stringResource(R.string.lyrics),
-                        tint = if (showLyrics) RedpotifyCrimson else Color.White.copy(alpha = 0.8f)
-                    )
+                // Spotify-style Inline Tappable Lyrics Preview Card below controls
+                if (!showLyrics && (state.lyrics != null || state.lyricsLoading)) {
+                    val lyricsCardBg = lerp(Color(0xFF1A1A22), accent, 0.55f)
+                    Surface(
+                        color = lyricsCardBg,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable { showLyrics = true }
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.lyrics),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White
+                                )
+                                Text(
+                                    text = "EXPAND",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White.copy(alpha = 0.72f)
+                                )
+                            }
+                            if (state.lyricsLoading) {
+                                Text("Loading lyrics…", color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.bodyMedium)
+                            } else {
+                                val lyricsData = state.lyrics
+                                val previewText = when {
+                                    lyricsData == null -> ""
+                                    lyricsData.synced && lyricsData.lines.isNotEmpty() -> {
+                                        val idx = LrclibClient.findActiveLineIndex(lyricsData.lines, posMs).coerceAtLeast(0)
+                                        lyricsData.lines.drop(idx).take(3).joinToString("\n") { it.text.ifBlank { "♪" } }
+                                    }
+                                    !lyricsData.plainLyrics.isNullOrBlank() -> {
+                                        lyricsData.plainLyrics.lineSequence().filter { it.isNotBlank() }.take(3).joinToString("\n")
+                                    }
+                                    else -> ""
+                                }
+                                if (previewText.isNotBlank()) {
+                                    BidiText(
+                                        text = previewText,
+                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = Color.White,
+                                        maxLines = 4,
+                                        fillWidth = true
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
-                IconButton(onClick = { showEqSleep = true }) {
-                    Icon(
-                        Icons.Rounded.Equalizer,
-                        contentDescription = "Equalizer & Sleep timer",
-                        tint = if (state.sleepTimerRemainingMs > 0L) RedpotifyCrimson else Color.White.copy(alpha = 0.8f)
-                    )
-                }
-                IconButton(onClick = { onDownloadTrack(track) }) {
-                    Icon(Icons.Rounded.Download, contentDescription = "Download offline", tint = Color.White.copy(alpha = 0.8f))
-                }
-                IconButton(onClick = { showQueue = true }) {
-                    Icon(Icons.AutoMirrored.Rounded.QueueMusic, contentDescription = stringResource(R.string.queue), tint = Color.White.copy(alpha = 0.8f))
-                }
+
+                Spacer(Modifier.height(16.dp))
             }
         }
     }
@@ -551,8 +815,8 @@ private fun LyricsPanel(
 
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(18.dp))
-            .background(Color.Black.copy(alpha = 0.35f))
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color(0xFF14141A))
             .padding(16.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -738,6 +1002,7 @@ fun WrongSongPickerSheet(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun EqualizerAndSleepSheet(container: AppContainer) {
     val scope = rememberCoroutineScope()
@@ -774,7 +1039,7 @@ private fun EqualizerAndSleepSheet(container: AppContainer) {
                 Text(
                     text = if (band.centerFreqHz >= 1000) "${band.centerFreqHz / 1000}kHz" else "${band.centerFreqHz}Hz",
                     style = MaterialTheme.typography.labelSmall,
-                    modifier = Modifier.size(width = 48.dp, height = 18.dp)
+                    modifier = Modifier.width(48.dp)
                 )
                 Slider(
                     value = currentVal.toFloat(),
@@ -808,7 +1073,10 @@ private fun EqualizerAndSleepSheet(container: AppContainer) {
                 style = MaterialTheme.typography.titleMedium
             )
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             listOf(0 to "Off", 15 to "15m", 30 to "30m", 60 to "60m").forEach { (mins, label) ->
                 FilterChip(
                     selected = (mins == 0 && playerState.sleepTimerRemainingMs == 0L),
@@ -844,7 +1112,12 @@ fun TrackContextSheetContent(
             CoverArt(url = track.coverUrl, contentDescription = track.name, size = 50.dp)
             Column(Modifier.weight(1f)) {
                 BidiText(text = track.name, style = MaterialTheme.typography.titleMedium, fillWidth = true)
-                BidiText(text = track.artistDisplay, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, fillWidth = true)
+                BidiText(
+                    text = track.artistDisplay,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fillWidth = true
+                )
             }
         }
         Spacer(Modifier.height(6.dp))
@@ -852,7 +1125,11 @@ fun TrackContextSheetContent(
         if (pickingPlaylist) {
             Text("Choose a playlist", style = MaterialTheme.typography.titleSmall)
             if (userPlaylists.isEmpty()) {
-                Text("No editable playlists found.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    "No editable playlists found.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             } else {
                 LazyColumn(modifier = Modifier.fillMaxWidth().height(220.dp)) {
                     items(userPlaylists, key = { it.id }) { pl ->
