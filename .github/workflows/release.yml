@@ -1,0 +1,150 @@
+name: Build & Publish Signed Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag or version (leave blank to use current version.properties)'
+        required: false
+        default: ''
+        type: string
+      release_notes:
+        description: 'Optional extra release notes'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v5
+
+      - name: Require release signing secrets (no debug-key fallback)
+        env:
+          KEYSTORE_B64: ${{ secrets.REDPOTIFY_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.REDPOTIFY_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.REDPOTIFY_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.REDPOTIFY_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASS" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASS" ]; then
+            echo "::error::Missing required release signing secrets! Refusing to build unsigned or debug-signed release."
+            exit 1
+          fi
+          if [ ! -f signing/release-cert-sha256.txt ]; then
+            echo "::error::Missing pinned certificate fingerprint signing/release-cert-sha256.txt!"
+            exit 1
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > release-keystore.jks
+          echo "REDPOTIFY_KEYSTORE_PATH=$PWD/release-keystore.jks" >> "$GITHUB_ENV"
+
+      - name: Resolve version
+        id: ver
+        run: python3 scripts/version_manager.py show --github-output
+
+      - name: Run unit tests and build signed Release APKs (arm64-v8a + universal)
+        env:
+          REDPOTIFY_KEYSTORE_PASSWORD: ${{ secrets.REDPOTIFY_KEYSTORE_PASSWORD }}
+          REDPOTIFY_KEY_ALIAS: ${{ secrets.REDPOTIFY_KEY_ALIAS }}
+          REDPOTIFY_KEY_PASSWORD: ${{ secrets.REDPOTIFY_KEY_PASSWORD }}
+        run: ./gradlew testDebugUnitTest assembleRelease -PenableAbiSplits=true --no-daemon
+
+      - name: Stage APKs, verify pinned certificate SHA-256 & check arm64 size budget
+        id: verify
+        run: |
+          set -euo pipefail
+          rm -f release-keystore.jks
+          mkdir -p dist
+          TAG="${{ steps.ver.outputs.tag }}"
+          PINNED_SHA=$(tr -d '[:space:]' < signing/release-cert-sha256.txt | tr 'A-Z' 'a-z')
+
+          ARM64_SRC="app/build/outputs/apk/release/app-arm64-v8a-release.apk"
+          UNI_SRC="app/build/outputs/apk/release/app-universal-release.apk"
+
+          if [ ! -f "$ARM64_SRC" ] || [ ! -f "$UNI_SRC" ]; then
+            echo "::error::Expected both arm64-v8a and universal signed APKs! Found:"
+            ls -la app/build/outputs/apk/release/ || true
+            exit 1
+          fi
+
+          ARM64_DST="dist/Redpotify-${TAG}-arm64-v8a.apk"
+          UNI_DST="dist/Redpotify-${TAG}-universal.apk"
+          cp "$ARM64_SRC" "$ARM64_DST"
+          cp "$UNI_SRC" "$UNI_DST"
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found in ANDROID_HOME!"
+            exit 1
+          fi
+
+          for APK in "$ARM64_DST" "$UNI_DST"; do
+            echo "Verifying signature for $APK ..."
+            ACTUAL_SHA=$("$APKSIGNER" verify --print-certs "$APK" | awk '/Signer #1 certificate SHA-256 digest:/ {print tolower($NF); exit}')
+            echo "  Actual SHA-256: $ACTUAL_SHA"
+            echo "  Pinned SHA-256: $PINNED_SHA"
+            if [ "$ACTUAL_SHA" != "$PINNED_SHA" ]; then
+              echo "::error::Certificate SHA-256 mismatch for $APK! Refusing to publish."
+              exit 1
+            fi
+          done
+
+          ARM64_BYTES=$(stat -c%s "$ARM64_DST")
+          MAX_BYTES=$((25 * 1024 * 1024))
+          echo "arm64-v8a size: $((ARM64_BYTES / 1024 / 1024)) MB ($ARM64_BYTES bytes)"
+          if [ "$ARM64_BYTES" -gt "$MAX_BYTES" ]; then
+            echo "::error::arm64-v8a APK exceeds 25 MB budget ($ARM64_BYTES bytes)!"
+            exit 1
+          fi
+
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+          echo "cert_sha256=$PINNED_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Upload signed APK artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: Redpotify-${{ steps.ver.outputs.tag }}-Release-APKs
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || steps.ver.outputs.tag }}
+          name: Redpotify ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            ${{ inputs.release_notes }}
+
+            ### Redpotify for Android `${{ steps.ver.outputs.tag }}`
+            - **Version:** `${{ steps.ver.outputs.version_name }}` (`versionCode` base `${{ steps.ver.outputs.version_code }}`)
+            - **Recommended APK (modern Android phones):** `Redpotify-${{ steps.ver.outputs.tag }}-arm64-v8a.apk`
+            - **Universal APK (all ABIs / emulators):** `Redpotify-${{ steps.ver.outputs.tag }}-universal.apk`
+            - **Checksums:** `SHA256SUMS.txt`
+            - **Pinned Signing Certificate SHA-256:** `${{ steps.verify.outputs.cert_sha256 }}` (updates seamlessly in-place over previous releases)
+          files: |
+            dist/*.apk
+            dist/SHA256SUMS.txt

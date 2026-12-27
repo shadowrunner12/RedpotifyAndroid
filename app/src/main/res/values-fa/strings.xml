@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ردپاتیفای</string>
+    <string name="nav_home">خانه</string>
+    <string name="nav_search">جستجو</string>
+    <string name="nav_library">کتابخانه</string>
+    <string name="settings_title">تنظیمات</string>
+    <string name="diagnostics_title">عیب‌یابی شبکه</string>
+    <string name="sign_in">ورود به حساب</string>
+    <string name="sign_out">خروج از حساب</string>
+    <string name="check_updates">بررسی بروزرسانی</string>
+    <string name="update_available">نسخه جدید در دسترس است</string>
+    <string name="up_to_date">برنامه به‌روز است</string>
+    <string name="download_install">دانلود و نصب</string>
+    <string name="downloads_title">دانلودها</string>
+    <string name="liked_songs">آهنگ‌های پسندیده</string>
+    <string name="lyrics">متن آهنگ</string>
+    <string name="queue">صف پخش</string>
+    <string name="wrong_song">آهنگ اشتباه است؟</string>
+    <string name="retry">تلاش مجدد</string>
+    <string name="copy_report">کپی گزارش</string>
+    <string name="run_diagnostics">اجرای تست شبکه</string>
+    <string name="widget_description">کنترل پخش ردپاتیفای از صفحه اصلی</string>
+</resources>

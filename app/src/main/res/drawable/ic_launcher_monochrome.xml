@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Monochrome variant of Redpotify static/logo.svg for Android 13+ themed icons -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="192"
+    android:viewportHeight="192">
+    <group
+        android:translateX="32"
+        android:translateY="32">
+        <path
+            android:pathData="M64,8 A56,56 0 1,0 64,120 A56,56 0 1,0 64,8 Z"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="8" />
+        <group
+            android:pivotX="64"
+            android:pivotY="64"
+            android:rotation="-8.5">
+            <path
+                android:pathData="M27,51 Q64,36 101,51"
+                android:strokeColor="#FFFFFF"
+                android:strokeLineCap="round"
+                android:strokeWidth="9.5" />
+            <path
+                android:pathData="M33,68 Q64,56 95,68"
+                android:strokeColor="#FFFFFF"
+                android:strokeLineCap="round"
+                android:strokeWidth="8" />
+            <path
+                android:pathData="M39,84 Q64,75 89,84"
+                android:strokeColor="#FFFFFF"
+                android:strokeLineCap="round"
+                android:strokeWidth="6.8" />
+        </group>
+    </group>
+</vector>

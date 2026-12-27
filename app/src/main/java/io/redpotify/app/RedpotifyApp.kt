@@ -1,0 +1,75 @@
+package io.redpotify.app
+
+import android.app.Application
+import android.content.Context
+import coil3.ImageLoader
+import coil3.SingletonImageLoader
+import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import io.redpotify.app.core.config.SpotifyConfigRegistry
+import io.redpotify.app.core.network.NetworkDiagnostics
+import io.redpotify.app.core.network.NetworkFactory
+import io.redpotify.app.core.network.NetworkMonitor
+import io.redpotify.app.core.security.EncryptedSessionStore
+import io.redpotify.app.data.preferences.SettingsRepository
+import io.redpotify.app.data.updater.DailyUpdateWorker
+import io.redpotify.app.data.updater.UpdateChecker
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+
+class AppContainer(context: Context) {
+    private val appContext = context.applicationContext
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    val settingsRepository = SettingsRepository(appContext)
+    val networkFactory = NetworkFactory()
+    val networkMonitor = NetworkMonitor(appContext)
+    val networkDiagnostics = NetworkDiagnostics(networkFactory, networkMonitor)
+    val spotifyConfigRegistry = SpotifyConfigRegistry()
+    val sessionStore = EncryptedSessionStore(appContext)
+    val updateChecker = UpdateChecker(okHttpClientProvider = { networkFactory.spotifyClient() })
+
+    init {
+        appScope.launch {
+            settingsRepository.settingsFlow.collect { settings ->
+                networkFactory.updateProxyConfig(settings.proxy)
+                spotifyConfigRegistry.applyUserOverrides(
+                    market = settings.market,
+                    customTotpSecret = settings.customTotpSecret,
+                    customTotpVersion = settings.customTotpVersion,
+                    customHashesJson = settings.customPathfinderHashesJson
+                )
+            }
+        }
+        appScope.launch {
+            settingsRepository.settingsFlow
+                .map { it.autoCheckUpdates }
+                .distinctUntilChanged()
+                .collect { enabled ->
+                    DailyUpdateWorker.schedule(appContext, enabled)
+                }
+        }
+    }
+}
+
+class RedpotifyApp : Application(), SingletonImageLoader.Factory {
+
+    lateinit var container: AppContainer
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        container = AppContainer(this)
+    }
+
+    override fun newImageLoader(context: Context): ImageLoader {
+        return ImageLoader.Builder(context)
+            .components {
+                add(OkHttpNetworkFetcherFactory(callFactory = { container.networkFactory.spotifyClient() }))
+            }
+            .build()
+    }
+}

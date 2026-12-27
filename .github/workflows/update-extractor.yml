@@ -1,0 +1,101 @@
+name: Weekly Update NewPipeExtractor
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 4 * * 1'
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  check-and-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Check latest NewPipeExtractor release
+        id: check
+        run: |
+          CURRENT=$(grep 'newpipeExtractor =' gradle/libs.versions.toml | sed 's/.*"\(.*\)".*/\1/')
+          PROJECT_KT=$(grep '^kotlin =' gradle/libs.versions.toml | sed 's/.*"\(.*\)".*/\1/')
+          LATEST=$(curl -fsSL https://api.github.com/repos/TeamNewPipe/NewPipeExtractor/releases/latest | jq -r '.tag_name')
+          echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
+          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
+          if [ -z "$LATEST" ] || [ "$LATEST" = "null" ] || [ "$LATEST" = "$CURRENT" ]; then
+            echo "needs_update=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          POM_URL="https://jitpack.io/com/github/TeamNewPipe/NewPipeExtractor/${LATEST}/NewPipeExtractor-${LATEST}.pom"
+          EXT_KT=$(curl -sL "$POM_URL" | python3 -c "
+          import sys, xml.etree.ElementTree as ET
+          try:
+              root = ET.fromstring(sys.stdin.read())
+              for dep in root.iter():
+                  if dep.tag.endswith('dependency'):
+                      aid = next((c.text for c in dep if c.tag.endswith('artifactId')), '')
+                      ver = next((c.text for c in dep if c.tag.endswith('version')), '')
+                      if aid == 'kotlin-stdlib' and ver:
+                          print(ver.strip())
+                          break
+          except Exception:
+              pass
+          ")
+          COMPATIBLE=$(python3 -c "
+          def mm(v):
+              p = [int(x) for x in v.split('.')[:2] if x.isdigit()]
+              return tuple(p) if len(p) == 2 else None
+          p, e = mm('$PROJECT_KT'), mm('$EXT_KT')
+          print('true' if (e is None or p is None or e <= p) else 'false')
+          ")
+          if [ "$COMPATIBLE" = "true" ]; then
+            echo "needs_update=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::NewPipeExtractor $LATEST requires Kotlin $EXT_KT (project uses $PROJECT_KT)"
+            echo "needs_update=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Apply NewPipeExtractor update
+        if: steps.check.outputs.needs_update == 'true'
+        run: |
+          LATEST="${{ steps.check.outputs.latest }}"
+          sed -i "s/newpipeExtractor = \".*\"/newpipeExtractor = \"$LATEST\"/" gradle/libs.versions.toml
+          python3 scripts/version_manager.py bump patch --note "Update NewPipeExtractor to $LATEST"
+
+      - name: Set up JDK 21
+        if: steps.check.outputs.needs_update == 'true'
+        uses: actions/setup-java@v5
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        if: steps.check.outputs.needs_update == 'true'
+        uses: gradle/actions/setup-gradle@v5
+
+      - name: Verify unit tests and debug build pass before opening PR
+        if: steps.check.outputs.needs_update == 'true'
+        run: ./gradlew lintDebug testDebugUnitTest assembleDebug --no-daemon
+
+      - name: Open Pull Request
+        if: steps.check.outputs.needs_update == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          LATEST="${{ steps.check.outputs.latest }}"
+          BRANCH="chore/update-newpipe-extractor-${LATEST}"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add gradle/libs.versions.toml version.properties app/build.gradle.kts CHANGELOG.md
+          git commit -m "chore(deps): update NewPipeExtractor to $LATEST"
+          git push -u origin "$BRANCH" --force-with-lease
+          gh pr create \
+            --title "chore(deps): update NewPipeExtractor to $LATEST" \
+            --body "Automated weekly check detected NewPipeExtractor \`$LATEST\`. Lint, unit tests, and debug build passed. Merge and tag to publish a new release." \
+            --base main \
+            --head "$BRANCH" || true

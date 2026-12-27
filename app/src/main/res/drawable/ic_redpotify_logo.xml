@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Exact desktop Redpotify static/logo.svg for splash screen and in-app brand badge -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="128dp"
+    android:height="128dp"
+    android:viewportWidth="128"
+    android:viewportHeight="128">
+    <path
+        android:fillColor="#E50914"
+        android:pathData="M64,4 A60,60 0 1,0 64,124 A60,60 0 1,0 64,4 Z" />
+    <group
+        android:pivotX="64"
+        android:pivotY="64"
+        android:rotation="-8.5">
+        <path
+            android:pathData="M27,51 Q64,36 101,51"
+            android:strokeColor="#0A0A0C"
+            android:strokeLineCap="round"
+            android:strokeWidth="9.5" />
+        <path
+            android:pathData="M33,68 Q64,56 95,68"
+            android:strokeColor="#0A0A0C"
+            android:strokeLineCap="round"
+            android:strokeWidth="8" />
+        <path
+            android:pathData="M39,84 Q64,75 89,84"
+            android:strokeColor="#0A0A0C"
+            android:strokeLineCap="round"
+            android:strokeWidth="6.8" />
+    </group>
+</vector>

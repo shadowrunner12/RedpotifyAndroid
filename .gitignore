@@ -1,0 +1,24 @@
+# Gradle & Build
+.gradle/
+build/
+app/build/
+dist/
+local.properties
+
+# Signing secrets (NEVER commit!)
+*.jks
+*.keystore
+signing.properties
+release-keystore.jks
+*.env
+
+# IDE
+.idea/
+*.iml
+.DS_Store
+*.swp
+*.swo
+.kotlin/
+
+# Logs
+*.log

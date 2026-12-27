@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Redpotify</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_search">Search</string>
+    <string name="nav_library">Library</string>
+    <string name="settings_title">Settings</string>
+    <string name="diagnostics_title">Network Diagnostics</string>
+    <string name="sign_in">Sign in</string>
+    <string name="sign_out">Sign out</string>
+    <string name="check_updates">Check for updates</string>
+    <string name="update_available">Update available</string>
+    <string name="up_to_date">You are up to date</string>
+    <string name="download_install">Download &amp; Install</string>
+    <string name="downloads_title">Downloads</string>
+    <string name="liked_songs">Liked Songs</string>
+    <string name="lyrics">Lyrics</string>
+    <string name="queue">Queue</string>
+    <string name="wrong_song">Wrong song?</string>
+    <string name="retry">Retry</string>
+    <string name="copy_report">Copy report</string>
+    <string name="run_diagnostics">Run diagnostics</string>
+    <string name="widget_description">Control Redpotify playback from your home screen</string>
+</resources>
