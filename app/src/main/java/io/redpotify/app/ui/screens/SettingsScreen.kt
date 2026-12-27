@@ -4,6 +4,8 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -30,6 +32,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -53,13 +56,14 @@ import io.redpotify.app.R
 import io.redpotify.app.data.updater.InstallTriggerResult
 import io.redpotify.app.domain.model.AppLanguage
 import io.redpotify.app.domain.model.AppSettings
+import io.redpotify.app.domain.model.AudioQuality
 import io.redpotify.app.domain.model.ProxyMode
 import io.redpotify.app.domain.model.ProxyProtocol
 import io.redpotify.app.domain.model.ThemeMode
 import io.redpotify.app.domain.model.UpdateInfo
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     container: AppContainer,
@@ -69,6 +73,7 @@ fun SettingsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val settings by container.settingsRepository.settingsFlow.collectAsState(initial = AppSettings())
+    val activeSession by container.repository.sessionFlow.collectAsState()
 
     var checkingUpdate by remember { mutableStateOf(false) }
     var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
@@ -80,6 +85,12 @@ fun SettingsScreen(
     var proxyPort by remember(settings.proxy.port) { mutableStateOf(settings.proxy.port.toString()) }
     var audioProxyHost by remember(settings.proxy.audioProxyHost) { mutableStateOf(settings.proxy.audioProxyHost) }
     var audioProxyPort by remember(settings.proxy.audioProxyPort) { mutableStateOf(settings.proxy.audioProxyPort.toString()) }
+
+    var marketInput by remember(settings.market) { mutableStateOf(settings.market) }
+    var totpSecretInput by remember(settings.customTotpSecret) { mutableStateOf(settings.customTotpSecret) }
+    var totpVerInput by remember(settings.customTotpVersion) { mutableStateOf(settings.customTotpVersion.toString()) }
+    var hashesJsonInput by remember(settings.customPathfinderHashesJson) { mutableStateOf(settings.customPathfinderHashesJson) }
+    var cacheSizeMb by remember { mutableStateOf(container.playerController.streamCacheSizeBytes() / (1024L * 1024L)) }
 
     Scaffold(
         topBar = {
@@ -100,9 +111,8 @@ fun SettingsScreen(
                 .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Spotify Account & Sign-Out (wipes Keystore + WebView cookies)
+            // Spotify Account & Sign-Out
             item {
-                val activeSession by container.repository.sessionFlow.collectAsState()
                 Card(
                     shape = RoundedCornerShape(16.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
@@ -123,9 +133,7 @@ fun SettingsScreen(
                                     }
                                 },
                                 modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(stringResource(R.string.sign_out))
-                            }
+                            ) { Text(stringResource(R.string.sign_out)) }
                         } else {
                             Text(
                                 "Not signed in. Sign in from Home or Library.",
@@ -137,7 +145,7 @@ fun SettingsScreen(
                 }
             }
 
-            // In-App Updates (Core in first release)
+            // In-App Updates
             item {
                 Card(
                     shape = RoundedCornerShape(16.dp),
@@ -153,19 +161,13 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text("Auto-check daily", style = MaterialTheme.typography.bodyMedium)
-                            Switch(
-                                checked = settings.autoCheckUpdates,
-                                onCheckedChange = { enabled ->
-                                    scope.launch { container.settingsRepository.update { it.copy(autoCheckUpdates = enabled) } }
-                                }
-                            )
-                        }
+                        ToggleSettingRow(
+                            label = "Auto-check daily",
+                            checked = settings.autoCheckUpdates,
+                            onCheckedChange = { enabled ->
+                                scope.launch { container.settingsRepository.update { it.copy(autoCheckUpdates = enabled) } }
+                            }
+                        )
                         Button(
                             onClick = {
                                 scope.launch {
@@ -186,9 +188,7 @@ fun SettingsScreen(
                                 Text(stringResource(R.string.check_updates))
                             }
                         }
-                        updateError?.let {
-                            Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                        }
+                        updateError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
                         updateInfo?.let { info ->
                             if (info.updateAvailable) {
                                 Text(
@@ -197,17 +197,10 @@ fun SettingsScreen(
                                     color = MaterialTheme.colorScheme.primary
                                 )
                                 if (info.changelog.isNotBlank()) {
-                                    Text(
-                                        info.changelog.take(400),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                    Text(info.changelog.take(400), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 if (downloadingUpdate) {
-                                    LinearProgressIndicator(
-                                        progress = { downloadProgress },
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
+                                    LinearProgressIndicator(progress = { downloadProgress }, modifier = Modifier.fillMaxWidth())
                                 } else {
                                     Button(
                                         onClick = {
@@ -215,38 +208,97 @@ fun SettingsScreen(
                                                 downloadingUpdate = true
                                                 downloadProgress = 0f
                                                 updateError = null
-                                                container.updateChecker.downloadAndVerifyApk(
-                                                    context = context,
-                                                    update = info,
-                                                    onProgress = { p -> downloadProgress = p }
-                                                ).onSuccess { apkFile ->
-                                                    when (val res = container.updateChecker.launchSystemInstaller(context, apkFile)) {
-                                                        InstallTriggerResult.InstallerOpened -> Unit
-                                                        InstallTriggerResult.NeedsUnknownSourcesPermission -> {
-                                                            Toast.makeText(context, "Allow install unknown apps, then tap Install again.", Toast.LENGTH_LONG).show()
-                                                        }
-                                                        is InstallTriggerResult.Failed -> {
-                                                            updateError = res.reason
+                                                container.updateChecker.downloadAndVerifyApk(context, info) { p -> downloadProgress = p }
+                                                    .onSuccess { apkFile ->
+                                                        when (val res = container.updateChecker.launchSystemInstaller(context, apkFile)) {
+                                                            InstallTriggerResult.InstallerOpened -> Unit
+                                                            InstallTriggerResult.NeedsUnknownSourcesPermission -> {
+                                                                Toast.makeText(context, "Allow install unknown apps, then tap Install again.", Toast.LENGTH_LONG).show()
+                                                            }
+                                                            is InstallTriggerResult.Failed -> updateError = res.reason
                                                         }
                                                     }
-                                                }.onFailure { err ->
-                                                    updateError = err.message ?: "Download/verify failed"
-                                                }
+                                                    .onFailure { updateError = it.message ?: "Download/verify failed" }
                                                 downloadingUpdate = false
                                             }
                                         },
                                         modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Text(stringResource(R.string.download_install))
-                                    }
+                                    ) { Text(stringResource(R.string.download_install)) }
                                 }
                             } else {
-                                Text(
-                                    "${stringResource(R.string.up_to_date)} (v${info.latestVersion})",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                Text("${stringResource(R.string.up_to_date)} (v${info.latestVersion})", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Playback, Quality (Wi-Fi vs Mobile) & Data Saver
+            item {
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                ) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Audio & Playback", style = MaterialTheme.typography.titleMedium)
+
+                        Text("Wi-Fi Audio Quality", style = MaterialTheme.typography.labelLarge)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            AudioQuality.entries.forEach { q ->
+                                FilterChip(
+                                    selected = settings.wifiQuality == q,
+                                    onClick = { scope.launch { container.settingsRepository.update { it.copy(wifiQuality = q) } } },
+                                    label = { Text("${q.name.replace('_', ' ')} (${q.targetBitrateKbps}k)") }
                                 )
                             }
+                        }
+
+                        Text("Mobile Data Quality", style = MaterialTheme.typography.labelLarge)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            AudioQuality.entries.forEach { q ->
+                                FilterChip(
+                                    selected = settings.mobileQuality == q,
+                                    onClick = { scope.launch { container.settingsRepository.update { it.copy(mobileQuality = q) } } },
+                                    label = { Text("${q.name.replace('_', ' ')} (${q.targetBitrateKbps}k)") }
+                                )
+                            }
+                        }
+
+                        ToggleSettingRow("Data Saver (force 64 kbps)", settings.dataSaver) { v ->
+                            scope.launch { container.settingsRepository.update { it.copy(dataSaver = v) } }
+                        }
+                        ToggleSettingRow("Gapless next-track preload", settings.gaplessPlayback) { v ->
+                            scope.launch { container.settingsRepository.update { it.copy(gaplessPlayback = v) } }
+                        }
+                        ToggleSettingRow("Loudness normalization", settings.loudnessNormalization) { v ->
+                            scope.launch { container.settingsRepository.update { it.copy(loudnessNormalization = v) } }
+                        }
+                        ToggleSettingRow("SponsorBlock (skip non-music segments)", settings.sponsorBlockEnabled) { v ->
+                            scope.launch { container.settingsRepository.update { it.copy(sponsorBlockEnabled = v) } }
+                        }
+
+                        Text("Crossfade: ${settings.crossfadeSeconds}s", style = MaterialTheme.typography.bodyMedium)
+                        Slider(
+                            value = settings.crossfadeSeconds.toFloat(),
+                            onValueChange = { v ->
+                                scope.launch { container.settingsRepository.update { it.copy(crossfadeSeconds = v.toInt()) } }
+                            },
+                            valueRange = 0f..12f,
+                            steps = 11
+                        )
+
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    container.playerController.clearStreamCache()
+                                    container.repository.clearMetadataCache()
+                                    cacheSizeMb = 0L
+                                    Toast.makeText(context, "Cleared stream & metadata cache (manual matches preserved)", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Clear Streaming Cache (${cacheSizeMb} MB)")
                         }
                     }
                 }
@@ -265,11 +317,7 @@ fun SettingsScreen(
                                 FilterChip(
                                     selected = settings.proxy.mode == mode,
                                     onClick = {
-                                        scope.launch {
-                                            container.settingsRepository.update {
-                                                it.copy(proxy = it.proxy.copy(mode = mode))
-                                            }
-                                        }
+                                        scope.launch { container.settingsRepository.update { it.copy(proxy = it.proxy.copy(mode = mode)) } }
                                     },
                                     label = { Text(mode.name) }
                                 )
@@ -281,11 +329,7 @@ fun SettingsScreen(
                                     FilterChip(
                                         selected = settings.proxy.protocol == proto,
                                         onClick = {
-                                            scope.launch {
-                                                container.settingsRepository.update {
-                                                    it.copy(proxy = it.proxy.copy(protocol = proto))
-                                                }
-                                            }
+                                            scope.launch { container.settingsRepository.update { it.copy(proxy = it.proxy.copy(protocol = proto)) } }
                                         },
                                         label = { Text(proto.name) }
                                     )
@@ -307,22 +351,8 @@ fun SettingsScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                             }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text("Split routing (separate audio proxy)", style = MaterialTheme.typography.bodyMedium)
-                                Switch(
-                                    checked = settings.proxy.splitRouting,
-                                    onCheckedChange = { split ->
-                                        scope.launch {
-                                            container.settingsRepository.update {
-                                                it.copy(proxy = it.proxy.copy(splitRouting = split))
-                                            }
-                                        }
-                                    }
-                                )
+                            ToggleSettingRow("Split routing (separate audio proxy)", settings.proxy.splitRouting) { split ->
+                                scope.launch { container.settingsRepository.update { it.copy(proxy = it.proxy.copy(splitRouting = split)) } }
                             }
                             if (settings.proxy.splitRouting) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -362,18 +392,88 @@ fun SettingsScreen(
                                     }
                                 },
                                 modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("Save Proxy")
-                            }
+                            ) { Text("Save Proxy") }
                         }
-                        OutlinedButton(
-                            onClick = onOpenDiagnostics,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
+                        OutlinedButton(onClick = onOpenDiagnostics, modifier = Modifier.fillMaxWidth()) {
                             Icon(Icons.Rounded.NetworkCheck, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.size(8.dp))
                             Text(stringResource(R.string.diagnostics_title))
                         }
+                    }
+                }
+            }
+
+            // Updatable Spotify Config Module (No remote code execution)
+            item {
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                ) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Spotify Endpoint Config (Advanced)", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Override market, TOTP secret, or Pathfinder SHA-256 hashes if Spotify rotates endpoints.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = marketInput,
+                                onValueChange = { marketInput = it.take(2).uppercase() },
+                                label = { Text("Market (e.g. US)") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = totpVerInput,
+                                onValueChange = { totpVerInput = it.filter(Char::isDigit) },
+                                label = { Text("TOTP Ver") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        OutlinedTextField(
+                            value = totpSecretInput,
+                            onValueChange = { totpSecretInput = it },
+                            label = { Text("Custom TOTP Secret (optional)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = hashesJsonInput,
+                            onValueChange = { hashesJsonInput = it },
+                            label = { Text("Custom Pathfinder Hashes JSON (optional)") },
+                            placeholder = { Text("""{"home":"<64-hex-sha256>"}""") },
+                            maxLines = 3,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Button(
+                            onClick = {
+                                val ver = totpVerInput.toIntOrNull() ?: 61
+                                val validation = container.spotifyConfigRegistry.applyUserOverrides(
+                                    market = marketInput,
+                                    customTotpSecret = totpSecretInput.trim(),
+                                    customTotpVersion = ver,
+                                    customHashesJson = hashesJsonInput.trim()
+                                )
+                                if (validation.isFailure) {
+                                    Toast.makeText(context, validation.exceptionOrNull()?.message ?: "Invalid config", Toast.LENGTH_LONG).show()
+                                } else {
+                                    scope.launch {
+                                        container.settingsRepository.update {
+                                            it.copy(
+                                                market = marketInput.ifBlank { "US" },
+                                                customTotpSecret = totpSecretInput.trim(),
+                                                customTotpVersion = ver,
+                                                customPathfinderHashesJson = hashesJsonInput.trim()
+                                            )
+                                        }
+                                        Toast.makeText(context, "Spotify config validated & saved", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Validate & Save Spotify Config") }
                     }
                 }
             }
@@ -390,9 +490,7 @@ fun SettingsScreen(
                             ThemeMode.entries.forEach { mode ->
                                 FilterChip(
                                     selected = settings.themeMode == mode,
-                                    onClick = {
-                                        scope.launch { container.settingsRepository.update { it.copy(themeMode = mode) } }
-                                    },
+                                    onClick = { scope.launch { container.settingsRepository.update { it.copy(themeMode = mode) } } },
                                     label = { Text(mode.name) }
                                 )
                             }
@@ -430,5 +528,21 @@ fun SettingsScreen(
 
             item { Spacer(Modifier.height(32.dp)) }
         }
+    }
+}
+
+@Composable
+private fun ToggleSettingRow(
+    label: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }

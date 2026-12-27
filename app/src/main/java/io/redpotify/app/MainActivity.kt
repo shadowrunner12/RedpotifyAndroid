@@ -66,6 +66,7 @@ import io.redpotify.app.ui.components.WrongSongPickerSheet
 import io.redpotify.app.ui.screens.AlbumDetailScreen
 import io.redpotify.app.ui.screens.ArtistDetailScreen
 import io.redpotify.app.ui.screens.DiagnosticsScreen
+import io.redpotify.app.ui.screens.HomeScreen
 import io.redpotify.app.ui.screens.LibraryScreen
 import io.redpotify.app.ui.screens.LoginScreen
 import io.redpotify.app.ui.screens.PlaylistDetailScreen
@@ -288,21 +289,15 @@ fun RedpotifyRootShell(
                             .padding(innerPadding)
                     ) {
                         when (selectedTab) {
-                            0 -> {
-                                if (session == null) {
-                                    StateMessageCard(
-                                        title = "Welcome to Redpotify",
-                                        subtitle = "Sign in with your Spotify web session to unlock your Home feed, playlists, Liked Songs, and YouTube Music audio playback.",
-                                        actionLabel = stringResource(R.string.sign_in),
-                                        onAction = { route = DetailRoute.Login }
-                                    )
-                                } else {
-                                    StateMessageCard(
-                                        title = "Signed in as ${session?.displayName ?: "Spotify User"}",
-                                        subtitle = "Tap any track in Search or Library to stream with Media3, synced lyrics, and queue controls."
-                                    )
-                                }
-                            }
+                            0 -> HomeScreen(
+                                container = container,
+                                onOpenLogin = { route = DetailRoute.Login },
+                                onOpenLikedSongs = { route = DetailRoute.LikedSongs },
+                                onPlayTrack = { container.playerController.playSingle(it) },
+                                onOpenPlaylist = { route = DetailRoute.Playlist(it) },
+                                onOpenAlbum = { route = DetailRoute.Album(it) },
+                                onOpenArtist = { route = DetailRoute.Artist(it) }
+                            )
                             1 -> SearchScreen(
                                 container = container,
                                 onOpenLogin = { route = DetailRoute.Login },

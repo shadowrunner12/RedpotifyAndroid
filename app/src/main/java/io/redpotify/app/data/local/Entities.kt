@@ -1,6 +1,7 @@
 package io.redpotify.app.data.local
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
 @Entity(tableName = "cached_tracks")
@@ -17,7 +18,10 @@ data class CachedTrackEntity(
     val updatedAtMs: Long
 )
 
-@Entity(tableName = "track_source_matches")
+@Entity(
+    tableName = "track_source_matches",
+    indices = [Index(value = ["isManualOverride"], name = "index_track_source_matches_isManualOverride")]
+)
 data class TrackMatchEntity(
     @PrimaryKey val spotifyId: String,
     val provider: String,
@@ -59,7 +63,10 @@ data class OfflineDownloadEntity(
     val downloadedAtMs: Long
 )
 
-@Entity(tableName = "play_history")
+@Entity(
+    tableName = "play_history",
+    indices = [Index(value = ["playedAtMs"], name = "index_play_history_playedAtMs")]
+)
 data class PlayHistoryEntity(
     @PrimaryKey val spotifyId: String,
     val payloadJson: String,

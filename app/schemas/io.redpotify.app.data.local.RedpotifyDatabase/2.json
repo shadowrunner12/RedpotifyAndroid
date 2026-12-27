@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 2,
-    "identityHash": "64dd84abcc17ba1df391ee713f647ace",
+    "identityHash": "4b559a4c86a57f578660ce99967d2cc3",
     "entities": [
       {
         "tableName": "cached_tracks",
@@ -131,7 +131,18 @@
           "columnNames": [
             "spotifyId"
           ]
-        }
+        },
+        "indices": [
+          {
+            "name": "index_track_source_matches_isManualOverride",
+            "unique": false,
+            "columnNames": [
+              "isManualOverride"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_track_source_matches_isManualOverride` ON `${TABLE_NAME}` (`isManualOverride`)"
+          }
+        ]
       },
       {
         "tableName": "cached_lyrics",
@@ -322,12 +333,23 @@
           "columnNames": [
             "spotifyId"
           ]
-        }
+        },
+        "indices": [
+          {
+            "name": "index_play_history_playedAtMs",
+            "unique": false,
+            "columnNames": [
+              "playedAtMs"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_play_history_playedAtMs` ON `${TABLE_NAME}` (`playedAtMs`)"
+          }
+        ]
       }
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '64dd84abcc17ba1df391ee713f647ace')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '4b559a4c86a57f578660ce99967d2cc3')"
     ]
   }
 }

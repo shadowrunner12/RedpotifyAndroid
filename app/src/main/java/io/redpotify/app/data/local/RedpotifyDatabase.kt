@@ -36,8 +36,8 @@ abstract class RedpotifyDatabase : RoomDatabase() {
          */
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("CREATE INDEX IF NOT EXISTS index_play_history_playedAtMs ON play_history(playedAtMs)")
-                db.execSQL("CREATE INDEX IF NOT EXISTS index_track_source_matches_manual ON track_source_matches(isManualOverride)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_play_history_playedAtMs` ON `play_history` (`playedAtMs`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_track_source_matches_isManualOverride` ON `track_source_matches` (`isManualOverride`)")
             }
         }
 
