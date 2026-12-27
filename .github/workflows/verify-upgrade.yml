@@ -1,0 +1,132 @@
+name: Verify In-Place Release Upgrade on Emulator
+
+on:
+  workflow_dispatch:
+    inputs:
+      previous_tag:
+        description: 'Previously published release tag to install first'
+        required: true
+        default: 'v0.1.1'
+        type: string
+  push:
+    tags:
+      - 'v1.*'
+
+jobs:
+  verify-inplace-upgrade:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v5
+
+      - name: Decode release signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.REDPOTIFY_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.REDPOTIFY_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.REDPOTIFY_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.REDPOTIFY_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASS" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASS" ]; then
+            echo "::error::Missing release signing secrets"
+            exit 1
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > release-keystore.jks
+          echo "REDPOTIFY_KEYSTORE_PATH=$PWD/release-keystore.jks" >> "$GITHUB_ENV"
+
+      - name: Build new signed universal release APK
+        env:
+          REDPOTIFY_KEYSTORE_PASSWORD: ${{ secrets.REDPOTIFY_KEYSTORE_PASSWORD }}
+          REDPOTIFY_KEY_ALIAS: ${{ secrets.REDPOTIFY_KEY_ALIAS }}
+          REDPOTIFY_KEY_PASSWORD: ${{ secrets.REDPOTIFY_KEY_PASSWORD }}
+        run: |
+          ./gradlew assembleRelease -PenableAbiSplits=true --no-daemon
+          rm -f release-keystore.jks
+          ls -lh app/build/outputs/apk/release/
+
+      - name: Download previous published release APK
+        env:
+          PREV_TAG: ${{ inputs.previous_tag || 'v0.1.1' }}
+        run: |
+          URL="https://github.com/shadowrunner12/RedpotifyAndroid/releases/download/${PREV_TAG}/Redpotify-${PREV_TAG}-universal.apk"
+          echo "Downloading previous release: $URL"
+          curl -fSL "$URL" -o previous-release-universal.apk
+          ls -lh previous-release-universal.apk
+
+      - name: Enable KVM group perms
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Install previous release, persist data, upgrade in-place, verify survival
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: |
+            set -euo pipefail
+            PKG="io.redpotify.app"
+            adb root
+            adb wait-for-device
+
+            echo "=== 1. Install previous signed release ==="
+            adb install previous-release-universal.apk
+            V1=$(adb shell dumpsys package "$PKG" | awk '/versionCode=/ {print $1; exit}')
+            INSTALL_T1=$(adb shell dumpsys package "$PKG" | awk '/firstInstallTime=/ {print $0; exit}')
+            echo "Installed previous version: $V1 ($INSTALL_T1)"
+
+            echo "=== 2. Launch previous release & persist sentinel in private app data ==="
+            adb shell am start -n "$PKG/.MainActivity"
+            sleep 5
+            PID1=$(adb shell pidof "$PKG")
+            echo "Previous app running with PID=$PID1"
+            adb shell "mkdir -p /data/data/$PKG/files && echo 'redpotify-upgrade-sentinel-ok' > /data/data/$PKG/files/upgrade_sentinel.txt && ls -la /data/data/$PKG/files/"
+
+            echo "=== 3. Upgrade IN-PLACE with new signed release (NO uninstall!) ==="
+            NEW_APK="app/build/outputs/apk/release/app-universal-release.apk"
+            adb install -r "$NEW_APK"
+            V2=$(adb shell dumpsys package "$PKG" | awk '/versionCode=/ {print $1; exit}')
+            INSTALL_T2=$(adb shell dumpsys package "$PKG" | awk '/firstInstallTime=/ {print $0; exit}')
+            echo "Upgraded version: $V2 ($INSTALL_T2)"
+            if [ "$V1" = "$V2" ]; then
+              echo "::error::versionCode did not increase ($V1 -> $V2)!"
+              exit 1
+            fi
+            if [ "$INSTALL_T1" != "$INSTALL_T2" ]; then
+              echo "::error::firstInstallTime changed ($INSTALL_T1 -> $INSTALL_T2) — not an in-place upgrade!"
+              exit 1
+            fi
+
+            echo "=== 4. Confirm persisted app data survived in-place upgrade ==="
+            SENTINEL=$(adb shell cat "/data/data/$PKG/files/upgrade_sentinel.txt" | tr -d '\r\n')
+            echo "Sentinel after upgrade: $SENTINEL"
+            if [ "$SENTINEL" != "redpotify-upgrade-sentinel-ok" ]; then
+              echo "::error::App data did NOT survive upgrade!"
+              exit 1
+            fi
+
+            echo "=== 5. Launch upgraded release and verify healthy process (no crash) ==="
+            adb shell am force-stop "$PKG"
+            adb shell am start -n "$PKG/.MainActivity"
+            sleep 6
+            PID2=$(adb shell pidof "$PKG")
+            echo "Upgraded app running cleanly with PID=$PID2"
+            if [ -z "$PID2" ]; then
+              echo "::error::Upgraded release failed to stay alive!"
+              adb logcat -d -t 80
+              exit 1
+            fi
+            echo "IN_PLACE_UPGRADE_VERIFIED_OK ($V1 -> $V2)"

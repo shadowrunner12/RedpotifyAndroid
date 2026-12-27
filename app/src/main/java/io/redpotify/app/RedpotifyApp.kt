@@ -2,6 +2,7 @@ package io.redpotify.app
 
 import android.app.Application
 import android.content.Context
+import androidx.glance.appwidget.updateAll
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
@@ -57,6 +58,7 @@ class AppContainer(context: Context) {
     val audioExtractor = YouTubeAudioExtractor(audioClientProvider = { networkFactory.audioClient() })
     val lrclibClient = LrclibClient(clientProvider = { networkFactory.spotifyClient() })
     val sponsorBlockClient = SponsorBlockClient(clientProvider = { networkFactory.audioClient() })
+    val downloadManager = io.redpotify.app.data.download.OfflineDownloadManager(appContext, database.downloadDao())
     val playerController: PlayerController by lazy {
         PlayerController(
             context = appContext,
@@ -67,7 +69,18 @@ class AppContainer(context: Context) {
             extractor = audioExtractor,
             lrclibClient = lrclibClient,
             sponsorBlockClient = sponsorBlockClient
-        )
+        ).also { pc ->
+            appScope.launch {
+                pc.uiState
+                    .map { Triple(it.currentTrack?.id, it.currentTrack?.name, it.isPlaying) }
+                    .distinctUntilChanged()
+                    .collect {
+                        runCatching {
+                            io.redpotify.app.widget.RedpotifyWidget().updateAll(appContext)
+                        }
+                    }
+            }
+        }
     }
     val updateChecker = UpdateChecker(okHttpClientProvider = { networkFactory.spotifyClient() })
 

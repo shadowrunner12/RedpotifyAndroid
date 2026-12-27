@@ -60,18 +60,19 @@ import io.redpotify.app.domain.model.SpotifyPlaylist
 import io.redpotify.app.domain.model.SpotifyTrack
 import io.redpotify.app.ui.components.FullPlayerOverlay
 import io.redpotify.app.ui.components.MiniPlayerBar
-import io.redpotify.app.ui.components.StateMessageCard
 import io.redpotify.app.ui.components.TrackContextSheetContent
 import io.redpotify.app.ui.components.WrongSongPickerSheet
 import io.redpotify.app.ui.screens.AlbumDetailScreen
 import io.redpotify.app.ui.screens.ArtistDetailScreen
 import io.redpotify.app.ui.screens.DiagnosticsScreen
+import io.redpotify.app.ui.screens.DownloadsScreen
 import io.redpotify.app.ui.screens.HomeScreen
 import io.redpotify.app.ui.screens.LibraryScreen
 import io.redpotify.app.ui.screens.LoginScreen
 import io.redpotify.app.ui.screens.PlaylistDetailScreen
 import io.redpotify.app.ui.screens.SearchScreen
 import io.redpotify.app.ui.screens.SettingsScreen
+import io.redpotify.app.ui.screens.StatsAndTransferScreen
 import io.redpotify.app.ui.theme.RedpotifyTheme
 import kotlinx.coroutines.launch
 
@@ -103,6 +104,8 @@ private sealed interface DetailRoute {
     data object Diagnostics : DetailRoute
     data object Login : DetailRoute
     data object LikedSongs : DetailRoute
+    data object Downloads : DetailRoute
+    data object Stats : DetailRoute
     data class Playlist(val playlist: SpotifyPlaylist) : DetailRoute
     data class Album(val album: SpotifyAlbum) : DetailRoute
     data class Artist(val artist: SpotifyArtist) : DetailRoute
@@ -128,10 +131,10 @@ fun RedpotifyRootShell(
     var cachedUserPlaylists by remember { mutableStateOf<List<SpotifyPlaylist>>(emptyList()) }
 
     LaunchedEffect(session?.accessToken) {
-        if (session != null) {
-            cachedUserPlaylists = container.repository.fetchUserPlaylists().getOrDefault(emptyList())
+        cachedUserPlaylists = if (session != null) {
+            container.repository.fetchUserPlaylists().getOrDefault(emptyList())
         } else {
-            cachedUserPlaylists = emptyList()
+            emptyList()
         }
     }
 
@@ -141,6 +144,10 @@ fun RedpotifyRootShell(
     val playSingleFromList: (SpotifyTrack, List<SpotifyTrack>) -> Unit = { track, list ->
         val idx = list.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
         container.playerController.playTracks(list.ifEmpty { listOf(track) }, idx, false)
+    }
+    val enqueueDownload: (SpotifyTrack) -> Unit = { tr ->
+        container.downloadManager.enqueue(tr)
+        Toast.makeText(context, "Downloading '${tr.name}'…", Toast.LENGTH_SHORT).show()
     }
 
     BackHandler(enabled = playerState.isFullPlayerOpen || route != DetailRoute.None) {
@@ -171,6 +178,20 @@ fun RedpotifyRootShell(
                     container = container,
                     onSignedIn = { route = DetailRoute.None },
                     onBack = { route = DetailRoute.None }
+                )
+            }
+            DetailRoute.Downloads -> {
+                DownloadsScreen(
+                    container = container,
+                    onBack = { route = DetailRoute.None },
+                    onPlayOfflineTrack = playSingleFromList
+                )
+            }
+            DetailRoute.Stats -> {
+                StatsAndTransferScreen(
+                    container = container,
+                    onBack = { route = DetailRoute.None },
+                    onPlayTrack = playSingleFromList
                 )
             }
             DetailRoute.LikedSongs -> {
@@ -312,8 +333,8 @@ fun RedpotifyRootShell(
                                 onOpenLogin = { route = DetailRoute.Login },
                                 onOpenLikedSongs = { route = DetailRoute.LikedSongs },
                                 onOpenPlaylist = { route = DetailRoute.Playlist(it) },
-                                onOpenDownloads = {},
-                                onOpenStats = {},
+                                onOpenDownloads = { route = DetailRoute.Downloads },
+                                onOpenStats = { route = DetailRoute.Stats },
                                 onPlayTrack = playSingleFromList,
                                 onTrackMore = { contextTrack = it }
                             )
@@ -333,9 +354,7 @@ fun RedpotifyRootShell(
                 container = container,
                 onClose = { container.playerController.setFullPlayerOpen(false) },
                 onOpenAddToPlaylist = { contextTrack = it },
-                onDownloadTrack = {
-                    Toast.makeText(context, "Offline downloads wired in Milestone 5", Toast.LENGTH_SHORT).show()
-                }
+                onDownloadTrack = enqueueDownload
             )
         }
 
@@ -379,7 +398,7 @@ fun RedpotifyRootShell(
                     },
                     onDownload = {
                         contextTrack = null
-                        Toast.makeText(context, "Offline downloads wired in Milestone 5", Toast.LENGTH_SHORT).show()
+                        enqueueDownload(tr)
                     },
                     onWrongSong = {
                         contextTrack = null
