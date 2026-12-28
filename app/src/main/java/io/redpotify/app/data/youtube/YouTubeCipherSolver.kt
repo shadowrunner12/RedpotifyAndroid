@@ -44,6 +44,7 @@ class YouTubeCipherSolver(
         private val PLAYER_HASH_REGEX = Regex("""\\?/s\\?/player\\?/([a-zA-Z0-9_-]{8,16})\\?/""")
         private val STS_REGEX = Regex("""(?:signatureTimestamp|sts)\s*[:=]\s*(\d{5,9})""")
         private val N_PARAM_REGEX = Regex("""([?&])n=([^&]+)""")
+        internal val MANIFEST_N_PATH_REGEX = Regex("""/n/([^/]+)/""")
     }
 
     private data class CachedProgram(
@@ -91,12 +92,46 @@ class YouTubeCipherSolver(
             }
         }
         var state = ensureProgram(variant = variant, forceRefresh = false, preferredPlayerId = preferredPlayerId)
+        if (state?.program == null && variant == PlayerJsVariant.TCL) {
+            state = ensureProgram(variant = PlayerJsVariant.MAIN, forceRefresh = false, preferredPlayerId = preferredPlayerId)
+        }
         var resolved = resolveFormatUrlsWithProgram(formats, state?.program)
-        if (hasCipher && resolved.all { it == null }) {
-            state = ensureProgram(variant = variant, forceRefresh = true, preferredPlayerId = preferredPlayerId)
+        if (hasCipher && resolved.all { it == null } && state?.program != null) {
+            val refreshVariant = if (variant == PlayerJsVariant.TCL) PlayerJsVariant.MAIN else variant
+            state = ensureProgram(variant = refreshVariant, forceRefresh = true, preferredPlayerId = preferredPlayerId)
             resolved = resolveFormatUrlsWithProgram(formats, state?.program)
         }
         resolved
+    }
+
+    /**
+     * Solves `/n/<challenge>/` path segments inside YouTube HLS/DASH manifest URLs (matching yt-dlp `_video.py`).
+     * Returns `(updatedUrl, status)` where status is `"none"`, `"solved"`, or `"failed"`.
+     */
+    suspend fun resolveManifestNChallenge(
+        manifestUrl: String,
+        variant: PlayerJsVariant = PlayerJsVariant.MAIN,
+        preferredPlayerId: String? = null
+    ): Pair<String, String> = withContext(Dispatchers.Default) {
+        val match = MANIFEST_N_PATH_REGEX.find(manifestUrl) ?: return@withContext (manifestUrl to "none")
+        val rawN = match.groupValues[1]
+        if (rawN.isBlank()) return@withContext (manifestUrl to "none")
+
+        var state = ensureProgram(variant = variant, forceRefresh = false, preferredPlayerId = preferredPlayerId)
+        if (state?.program == null && variant != PlayerJsVariant.MAIN) {
+            state = ensureProgram(variant = PlayerJsVariant.MAIN, forceRefresh = false, preferredPlayerId = preferredPlayerId)
+        }
+        val program = state?.program ?: return@withContext (manifestUrl to "failed")
+        val solvedN = try {
+            program.transformN(rawN).takeIf { it.isNotBlank() && it != rawN }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        } ?: return@withContext (manifestUrl to "failed")
+
+        val updated = manifestUrl.replaceFirst(MANIFEST_N_PATH_REGEX, "/n/$solvedN/")
+        updated to "solved"
     }
 
     internal suspend fun resolveFormatUrlsWithProgram(

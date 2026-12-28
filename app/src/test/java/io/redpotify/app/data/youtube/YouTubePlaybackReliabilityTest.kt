@@ -523,4 +523,64 @@ class YouTubePlaybackReliabilityTest {
         }
         assertEquals("SID=abc; SOCS=CAI", YouTubePlaybackHttp.resolveStreamCookies(chunkUrl))
     }
+
+    @Test
+    fun `manifest n path regex extracts and replaces HLS manifest n challenge`() {
+        val url = "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/123/n/agfaZCyjNKgMFHbI/source/youtube/file/index.m3u8"
+        val match = YouTubeCipherSolver.MANIFEST_N_PATH_REGEX.find(url)
+        assertNotNull(match)
+        assertEquals("agfaZCyjNKgMFHbI", match!!.groupValues[1])
+        val replaced = url.replaceFirst(YouTubeCipherSolver.MANIFEST_N_PATH_REGEX, "/n/SOLVED_TOKEN/")
+        assertTrue(replaced.contains("/n/SOLVED_TOKEN/source/"))
+        assertFalse(replaced.contains("agfaZCyjNKgMFHbI"))
+    }
+
+    @Test
+    fun `tv_downgraded OK with SABR-only adaptiveFormats appears in error summary`() = runBlocking {
+        val session = io.redpotify.app.core.security.YouTubeSession(
+            cookieHeader = "SID=sid_val; SAPISID=sap_val; __Secure-3PSID=s3_val",
+            sapisid = "sap_val"
+        )
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = request.path.orEmpty()
+                if (p.startsWith("/watch")) {
+                    return MockResponse().setResponseCode(200).setBody(
+                        """<html><script>ytcfg.set({"VISITOR_DATA":"vis","DATASYNC_ID":"d||u","SESSION_INDEX":0,"STS":20802001,"LOGGED_IN":true});</script></html>"""
+                    )
+                }
+                if (p.startsWith("/youtubei/v1/visitor_id")) {
+                    return MockResponse().setResponseCode(200).setBody("""{"responseContext":{"visitorData":"v"}}""")
+                }
+                if (p.startsWith("/youtubei/v1/player")) {
+                    val clientId = request.getHeader("X-Youtube-Client-Name").orEmpty()
+                    if (clientId == "7" && request.getHeader("Cookie") != null) {
+                        return MockResponse().setResponseCode(200).setBody(
+                            """{"playabilityStatus":{"status":"OK"},"streamingData":{"adaptiveFormats":[{"itag":251,"mimeType":"audio/webm; codecs=\"opus\""}]}}"""
+                        )
+                    }
+                    return MockResponse().setResponseCode(403)
+                }
+                return MockResponse().setResponseCode(404)
+            }
+        }
+
+        val extractor = YouTubeAudioExtractor(
+            audioClientProvider = { OkHttpClient.Builder().build() },
+            ytSessionProvider = { session },
+            originOverride = server.url("/").toString().trimEnd('/'),
+            gapisPlayerUrlOverride = server.url("/youtubei/v1/player?prettyPrint=false").toString(),
+            newPipeFallbackOverride = { Result.failure(IllegalStateException("np fail")) },
+            initNewPipe = false
+        )
+
+        val res = extractor.resolveAudioStreams("dQw4w9WgXcQ", forceRefresh = true, totalBudgetMs = 8_000L)
+        assertTrue(res.isFailure)
+        val msg = res.exceptionOrNull()?.message.orEmpty()
+        assertTrue(
+            "Expected tv_downgraded no streamingData/playable streams in summary, got: $msg",
+            msg.contains("tv_downgraded: no streamingData") || msg.contains("tv_downgraded: no playable streams")
+        )
+        assertFalse("Must not log duplicate empty body on HTTP 403: $msg", msg.contains("empty body"))
+    }
 }

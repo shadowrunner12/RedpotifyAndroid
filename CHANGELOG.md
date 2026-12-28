@@ -2,6 +2,9 @@
 
 All notable changes to Redpotify for Android are documented here.
 
+## [1.1.8] - 2026-12-28
+- Solve /n/ challenge in HLS manifest URLs, avoid TCL cipher re-fetch loop with MAIN fallback, log zero-stream InnerTube responses (tv_downgraded visibility), and move OkHttp resetConnections off main thread.
+
 ## [1.1.7] - 2026-12-28
 - Append streaming PO token as /pot/<token> path segment on HLS manifest URLs.
 

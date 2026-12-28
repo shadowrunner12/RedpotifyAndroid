@@ -268,7 +268,7 @@ class PlayerController(
                             wasPlayingBeforeDisconnect = true
                         }
                     } else {
-                        networkFactory.resetConnections()
+                        withContext(Dispatchers.IO) { networkFactory.resetConnections() }
                         val st = _uiState.value
                         if (st.currentTrack != null && !st.isOfflinePlayback &&
                             (wasPlayingBeforeDisconnect || st.errorMessage != null || exoPlayer.playbackState == Player.STATE_IDLE)

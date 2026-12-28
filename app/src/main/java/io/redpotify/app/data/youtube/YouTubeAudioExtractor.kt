@@ -913,9 +913,19 @@ class YouTubeAudioExtractor(
                 null
             }
 
-            if (rawBody.isNullOrBlank()) continue
+            if (rawBody.isNullOrBlank()) {
+                if (httpCode != null && httpCode in 200..299) {
+                    attemptSummary.add("${profile.label}: empty body")
+                    PlaybackDiagnosticsLog.log("IT_EMPTY", "Empty player response body", client = profile.label, httpCode = httpCode)
+                }
+                continue
+            }
 
-            val root = runCatching { json.parseToJsonElement(rawBody) as? JsonObject }.getOrNull() ?: continue
+            val root = runCatching { json.parseToJsonElement(rawBody) as? JsonObject }.getOrNull() ?: run {
+                attemptSummary.add("${profile.label}: bad json")
+                PlaybackDiagnosticsLog.log("IT_JSON_ERR", "Invalid JSON player response", client = profile.label, httpCode = httpCode)
+                continue
+            }
             val responseContext = root["responseContext"] as? JsonObject
             val mainWebCtx = responseContext?.get("mainAppWebResponseContext") as? JsonObject
             val loggedOutFlag = mainWebCtx?.get("loggedOut")?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
@@ -963,8 +973,19 @@ class YouTubeAudioExtractor(
                 urlSuffix = if (cpn != null) "&cpn=$cpn" else "",
                 jsVariant = profile.jsVariant,
                 preferredPlayerId = ytcfg?.playerId,
-                streamingPoToken = poTokens?.streamingPoToken
-            ) ?: continue
+                streamingPoToken = poTokens?.streamingPoToken,
+                clientLabel = profile.label
+            ) ?: run {
+                attemptSummary.add("${profile.label}: no streamingData(li=$loggedInLabel)")
+                PlaybackDiagnosticsLog.log(
+                    "IT_NO_STREAMS",
+                    "OK but streamingData missing logged_in=$loggedInLabel",
+                    client = profile.label,
+                    httpCode = httpCode,
+                    durationMs = System.currentTimeMillis() - stepStartMs
+                )
+                continue
+            }
 
             parsed.audioStreams.forEach { opt ->
                 YouTubePlaybackHttp.registerStreamUserAgent(opt.url, profile.userAgent)
@@ -1047,6 +1068,16 @@ class YouTubeAudioExtractor(
                 }
                 lastError = "InnerTube ${profile.label} HLS segment rejected"
                 attemptSummary.add("${profile.label}: hls fail(li=$loggedInLabel)")
+            } else if (candidate == null) {
+                lastError = "InnerTube ${profile.label} returned no playable streams"
+                attemptSummary.add("${profile.label}: no playable streams(li=$loggedInLabel)")
+                PlaybackDiagnosticsLog.log(
+                    "IT_NO_STREAMS",
+                    "OK but 0 playable streams and no HLS logged_in=$loggedInLabel",
+                    client = profile.label,
+                    httpCode = httpCode,
+                    durationMs = System.currentTimeMillis() - stepStartMs
+                )
             }
         }
 
@@ -1060,7 +1091,8 @@ class YouTubeAudioExtractor(
         urlSuffix: String,
         jsVariant: PlayerJsVariant = PlayerJsVariant.MAIN,
         preferredPlayerId: String? = null,
-        streamingPoToken: String? = null
+        streamingPoToken: String? = null,
+        clientLabel: String = ""
     ): ResolvedAudioStreams? {
         val streamingData = root["streamingData"] as? JsonObject ?: return null
         val details = root["videoDetails"] as? JsonObject
@@ -1069,10 +1101,24 @@ class YouTubeAudioExtractor(
         val durationSecs = details?.get("lengthSeconds")?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L
         val safeDur = durationSecs.coerceAtLeast(1L)
         val rawHlsUrl = streamingData["hlsManifestUrl"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-        // HLS takes the token as a path segment; segments inherit it from the manifest
+        // Solve /n/<challenge>/ path segment (matches yt-dlp _video.py), then append /pot/<token>
         val hlsUrl = rawHlsUrl?.let { url ->
-            if (streamingPoToken.isNullOrBlank() || "/pot/" in url) url
-            else "${url.trimEnd('/')}/pot/$streamingPoToken"
+            val (nResolvedUrl, nStatus) = if (cipherSolver != null) {
+                cipherSolver.resolveManifestNChallenge(
+                    manifestUrl = url,
+                    variant = jsVariant,
+                    preferredPlayerId = preferredPlayerId
+                )
+            } else {
+                url to "no_solver"
+            }
+            PlaybackDiagnosticsLog.log(
+                "HLS_N",
+                "status=$nStatus hasPot=${!streamingPoToken.isNullOrBlank()}",
+                client = clientLabel.ifBlank { jsVariant.cachePrefix }
+            )
+            if (streamingPoToken.isNullOrBlank() || "/pot/" in nResolvedUrl) nResolvedUrl
+            else "${nResolvedUrl.trimEnd('/')}/pot/$streamingPoToken"
         }
 
         val adaptiveAudioObjs = (streamingData["adaptiveFormats"] as? JsonArray).orEmpty()
