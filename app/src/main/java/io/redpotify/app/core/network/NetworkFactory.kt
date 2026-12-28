@@ -75,6 +75,7 @@ class NetworkFactory(
     private var currentConfig: ProxyConfig = ProxyConfig()
     private var spotifyClientCache: OkHttpClient? = null
     private var audioClientCache: OkHttpClient? = null
+    private var audioClientNoRetryCache: OkHttpClient? = null
 
     fun updateProxyConfig(config: ProxyConfig) {
         synchronized(lock) {
@@ -82,8 +83,10 @@ class NetworkFactory(
             currentConfig = config
             spotifyClientCache?.connectionPool?.evictAll()
             audioClientCache?.connectionPool?.evictAll()
+            audioClientNoRetryCache?.connectionPool?.evictAll()
             spotifyClientCache = null
             audioClientCache = null
+            audioClientNoRetryCache = null
             configureSocksAuthenticator(config)
         }
     }
@@ -102,11 +105,18 @@ class NetworkFactory(
         }
     }
 
+    fun audioClientNoRetry(): OkHttpClient = synchronized(lock) {
+        audioClientNoRetryCache ?: stripRetryInterceptor(audioClient()).also {
+            audioClientNoRetryCache = it
+        }
+    }
+
     fun resetConnections() {
         synchronized(lock) {
             dns.clear()
             spotifyClientCache?.connectionPool?.evictAll()
             audioClientCache?.connectionPool?.evictAll()
+            audioClientNoRetryCache?.connectionPool?.evictAll()
         }
     }
 
@@ -132,6 +142,15 @@ class NetworkFactory(
 
         applyProxy(builder, config, target)
         return builder.build()
+    }
+
+    companion object {
+        fun stripRetryInterceptor(base: OkHttpClient): OkHttpClient {
+            val builder = base.newBuilder()
+            builder.interceptors().removeAll { it is RetryBackoffInterceptor }
+            builder.retryOnConnectionFailure(false)
+            return builder.build()
+        }
     }
 
     private fun applyProxy(

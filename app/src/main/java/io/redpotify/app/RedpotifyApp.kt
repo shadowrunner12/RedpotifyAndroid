@@ -7,6 +7,8 @@ import coil3.ImageLoader
 import coil3.SingletonImageLoader
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import io.redpotify.app.core.config.SpotifyConfigRegistry
+import io.redpotify.app.core.diagnostics.CrashHandler
+import io.redpotify.app.core.diagnostics.PlaybackDiagnosticsLog
 import io.redpotify.app.core.network.NetworkDiagnostics
 import io.redpotify.app.core.network.NetworkFactory
 import io.redpotify.app.core.network.NetworkMonitor
@@ -23,6 +25,7 @@ import io.redpotify.app.data.updater.DailyUpdateWorker
 import io.redpotify.app.data.updater.UpdateChecker
 import io.redpotify.app.data.youtube.YouTubeAudioExtractor
 import io.redpotify.app.player.PlayerController
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -32,7 +35,10 @@ import kotlinx.coroutines.launch
 
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
-    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val appExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        PlaybackDiagnosticsLog.logError("APP_SCOPE_ERR", throwable)
+    }
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + appExceptionHandler)
 
     val settingsRepository = SettingsRepository(appContext)
     val networkFactory = NetworkFactory()
@@ -60,7 +66,8 @@ class AppContainer(context: Context) {
     val audioExtractor = YouTubeAudioExtractor(
         audioClientProvider = { networkFactory.audioClient() },
         ytSessionProvider = { youtubeSessionStore.session.value },
-        cacheRootDir = appContext.cacheDir
+        cacheRootDir = appContext.cacheDir,
+        appContext = appContext
     )
     val lrclibClient = LrclibClient(clientProvider = { networkFactory.spotifyClient() })
     val sponsorBlockClient = SponsorBlockClient(clientProvider = { networkFactory.audioClient() })
@@ -93,13 +100,15 @@ class AppContainer(context: Context) {
     init {
         appScope.launch {
             settingsRepository.settingsFlow.collect { settings ->
-                networkFactory.updateProxyConfig(settings.proxy)
-                spotifyConfigRegistry.applyUserOverrides(
-                    market = settings.market,
-                    customTotpSecret = settings.customTotpSecret,
-                    customTotpVersion = settings.customTotpVersion,
-                    customHashesJson = settings.customPathfinderHashesJson
-                )
+                runCatching {
+                    networkFactory.updateProxyConfig(settings.proxy)
+                    spotifyConfigRegistry.applyUserOverrides(
+                        market = settings.market,
+                        customTotpSecret = settings.customTotpSecret,
+                        customTotpVersion = settings.customTotpVersion,
+                        customHashesJson = settings.customPathfinderHashesJson
+                    )
+                }.onFailure { PlaybackDiagnosticsLog.logError("SETTINGS_APPLY_ERR", it) }
             }
         }
         appScope.launch {
@@ -107,7 +116,8 @@ class AppContainer(context: Context) {
                 .map { it.autoCheckUpdates }
                 .distinctUntilChanged()
                 .collect { enabled ->
-                    DailyUpdateWorker.schedule(appContext, enabled)
+                    runCatching { DailyUpdateWorker.schedule(appContext, enabled) }
+                        .onFailure { PlaybackDiagnosticsLog.logError("UPDATER_SCHED_ERR", it) }
                 }
         }
     }
@@ -120,6 +130,8 @@ class RedpotifyApp : Application(), SingletonImageLoader.Factory {
 
     override fun onCreate() {
         super.onCreate()
+        CrashHandler.install(this)
+        PlaybackDiagnosticsLog.log("APP", "Started v${BuildConfig.VERSION_NAME} (extractor ${BuildConfig.EXTRACTOR_VERSION})")
         container = AppContainer(this)
     }
 

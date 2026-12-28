@@ -35,8 +35,8 @@ val versionProps = Properties().apply {
         file.inputStream().use { load(it) }
     }
 }
-val appVersionCode = versionProps.getProperty("VERSION_CODE")?.trim()?.toIntOrNull() ?: 6
-val appVersionName = versionProps.getProperty("VERSION_NAME")?.trim()?.takeIf { it.isNotBlank() } ?: "1.1.2"
+val appVersionCode = versionProps.getProperty("VERSION_CODE")?.trim()?.toIntOrNull() ?: 7
+val appVersionName = versionProps.getProperty("VERSION_NAME")?.trim()?.takeIf { it.isNotBlank() } ?: "1.1.3"
 
 val enableAbiSplits = providers.gradleProperty("enableAbiSplits").orNull == "true" ||
     gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }

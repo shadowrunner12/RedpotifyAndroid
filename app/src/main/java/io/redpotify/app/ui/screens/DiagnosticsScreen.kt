@@ -3,6 +3,7 @@ package io.redpotify.app.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -20,8 +21,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Error
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -34,6 +37,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -47,9 +51,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import io.redpotify.app.AppContainer
 import io.redpotify.app.R
+import io.redpotify.app.core.diagnostics.PlaybackDiagnosticsLog
 import io.redpotify.app.core.network.DiagnosticReport
 import io.redpotify.app.ui.theme.RedpotifyCrimson
 import kotlinx.coroutines.launch
@@ -64,12 +71,42 @@ fun DiagnosticsScreen(
     val scope = rememberCoroutineScope()
     var report by remember { mutableStateOf<DiagnosticReport?>(null) }
     var running by remember { mutableStateOf(false) }
+    var crashReport by remember { mutableStateOf(PlaybackDiagnosticsLog.getLastCrash()) }
+    var logLines by remember { mutableStateOf(PlaybackDiagnosticsLog.getEntriesNewestFirst()) }
+
+    fun refreshLogs() {
+        crashReport = PlaybackDiagnosticsLog.getLastCrash()
+        logLines = PlaybackDiagnosticsLog.getEntriesNewestFirst()
+    }
 
     fun runTests() {
         scope.launch {
             running = true
-            report = container.networkDiagnostics.runAll()
+            report = runCatching { container.networkDiagnostics.runAll() }.getOrNull()
+            refreshLogs()
             running = false
+        }
+    }
+
+    fun buildFullReport(): String = buildString {
+        report?.let {
+            appendLine(it.toShareableText())
+            appendLine()
+        }
+        appendLine("Last working YouTube client: ${container.audioExtractor.lastWorkingClient ?: "none"}")
+        appendLine(PlaybackDiagnosticsLog.toShareableReport())
+    }
+
+    fun shareText(text: String) {
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "Redpotify Diagnostics Log")
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        runCatching {
+            context.startActivity(Intent.createChooser(intent, "Share diagnostics log"))
+        }.onFailure {
+            Toast.makeText(context, "Could not open share sheet", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -134,6 +171,72 @@ fun DiagnosticsScreen(
                 }
             }
 
+            // Copy & Share full redacted diagnostics + playback + crash log
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("Redpotify Diagnostics", buildFullReport()))
+                            Toast.makeText(context, "Report copied (secrets redacted)", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.size(6.dp))
+                        Text(stringResource(R.string.copy_report))
+                    }
+                    OutlinedButton(
+                        onClick = { shareText(buildFullReport()) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.size(6.dp))
+                        Text("Share")
+                    }
+                }
+            }
+
+            // Last Crash Report (persisted across restarts)
+            crashReport?.let { crash ->
+                item {
+                    Card(
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+                    ) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "Last Crash Report",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                TextButton(onClick = {
+                                    PlaybackDiagnosticsLog.clearCrash()
+                                    refreshLogs()
+                                }) {
+                                    Text("Clear", color = MaterialTheme.colorScheme.onErrorContainer)
+                                }
+                            }
+                            Text(
+                                text = crash.take(1600),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                lineHeight = 14.sp,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                    }
+                }
+            }
+
             report?.let { rep ->
                 item {
                     Card(
@@ -155,18 +258,11 @@ fun DiagnosticsScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            Spacer(Modifier.height(6.dp))
-                            OutlinedButton(
-                                onClick = {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("Redpotify Diagnostics", rep.toShareableText()))
-                                    Toast.makeText(context, "Report copied (secrets redacted)", Toast.LENGTH_SHORT).show()
-                                }
-                            ) {
-                                Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.size(6.dp))
-                                Text(stringResource(R.string.copy_report))
-                            }
+                            Text(
+                                "Last working YT client: ${container.audioExtractor.lastWorkingClient ?: "none"}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }
@@ -206,7 +302,51 @@ fun DiagnosticsScreen(
                 }
             }
 
-            item { Spacer(Modifier.height(24.dp)) }
+            // Playback Diagnostic Log
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Playback Log (${logLines.size})",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    IconButton(onClick = {
+                        PlaybackDiagnosticsLog.clearLog()
+                        refreshLogs()
+                    }) {
+                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Clear log")
+                    }
+                }
+            }
+
+            if (logLines.isEmpty()) {
+                item {
+                    Text(
+                        "No playback events logged yet. Try playing a track, then return here to inspect or share the log.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                items(logLines.take(120)) { line ->
+                    Text(
+                        text = line,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.5.sp,
+                        lineHeight = 14.sp,
+                        color = if (line.contains("[CRASH]") || line.contains("ERR")) {
+                            RedpotifyCrimson
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
+            }
+
+            item { Spacer(Modifier.height(148.dp)) }
         }
     }
 }

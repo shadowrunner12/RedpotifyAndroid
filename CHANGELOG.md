@@ -2,6 +2,9 @@
 
 All notable changes to Redpotify for Android are documented here.
 
+## [1.1.3] - 2026-12-28
+- Fix playback hanging on loading and post-load crashes: add redacted crash handler & playback diagnostics log (viewable/shareable in Diagnostics), guard all PlayerController coroutines & PlaybackService startup, port RedTube stream probing (GET Range + DASH/POST fallback), add strict 20s budget with cancellable OkHttp header+body reads and guaranteed NewPipe fallback, remove per-stream fallback DASH manifest loop, remember lastWorkingClient, and add BufferingWatchdog.
+
 ## [1.1.2] - 2026-12-28
 - Fix playback stuck on loading (stop swallowing ExoPlayer prepare errors, fast client ordering, bounded timeouts, HLS fallback) and fix missing Media3 background playback notification bar (addSession, MediaController binding, Next/Previous ForwardingPlayer, Android 13+ POST_NOTIFICATIONS permission)
 

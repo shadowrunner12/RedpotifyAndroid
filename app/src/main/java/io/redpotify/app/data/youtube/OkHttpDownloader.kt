@@ -1,6 +1,9 @@
 package io.redpotify.app.data.youtube
 
 import io.redpotify.app.core.security.YouTubeSession
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -9,6 +12,76 @@ import org.schabi.newpipe.extractor.downloader.Request
 import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+/**
+ * Suspends until the OkHttp call AND [block] (including reading the response body) complete.
+ * Cancels the underlying socket immediately if the calling coroutine is cancelled or hits
+ * `withTimeoutOrNull`, aborting both stalled header reads and stalled body reads.
+ */
+suspend fun <T> OkHttpClient.awaitCancellableUse(
+    request: okhttp3.Request,
+    block: (okhttp3.Response) -> T
+): T = suspendCancellableCoroutine { cont ->
+    val call = newCall(request)
+    cont.invokeOnCancellation {
+        runCatching { call.cancel() }
+    }
+    call.enqueue(object : Callback {
+        override fun onFailure(call: Call, e: IOException) {
+            if (cont.isActive) {
+                cont.resumeWithException(e)
+            }
+        }
+
+        override fun onResponse(call: Call, response: okhttp3.Response) {
+            response.use { resp ->
+                try {
+                    val value = block(resp)
+                    if (cont.isActive) {
+                        cont.resume(value)
+                    }
+                } catch (t: Throwable) {
+                    if (cont.isActive) {
+                        cont.resumeWithException(t)
+                    }
+                }
+            }
+        }
+    })
+}
+
+/**
+ * Suspends until the OkHttp call headers arrive, and cancels the underlying socket immediately
+ * if the calling coroutine is cancelled or hits `withTimeoutOrNull`.
+ */
+suspend fun OkHttpClient.awaitCancellable(request: okhttp3.Request): okhttp3.Response =
+    suspendCancellableCoroutine { cont ->
+        val call = newCall(request)
+        cont.invokeOnCancellation {
+            runCatching { call.cancel() }
+        }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) {
+                    cont.resumeWithException(e)
+                }
+            }
+
+            override fun onResponse(call: Call, response: okhttp3.Response) {
+                if (cont.isActive) {
+                    cont.resume(response) { _, value, _ ->
+                        runCatching { value.close() }
+                    }
+                } else {
+                    runCatching { response.close() }
+                }
+            }
+        })
+    }
 
 /**
  * Clean OkHttp-backed NewPipeExtractor Downloader ported from RedTube:
@@ -18,6 +91,7 @@ import java.io.IOException
  * - On YouTube Web hosts (`www.youtube.com`, `m.youtube.com`, `music.youtube.com`), attaches the user's
  *   encrypted YouTube session cookies + `SAPISIDHASH` Authorization for WEB client requests so VPN IPs
  *   bypass "Sign in to confirm you're not a bot".
+ * - Tracks active blocking calls so `cancelActiveCalls()` interrupts stuck `StreamInfo.getInfo()`.
  * - Never leaks YouTube cookies to non-YouTube hosts.
  */
 class OkHttpDownloader(
@@ -30,6 +104,15 @@ class OkHttpDownloader(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
         private const val YOUTUBE_CONSENT_COOKIE = "SOCS=CAI"
         private val WEB_CLIENT_NAMES = setOf("1", "2", "67")
+        private val activeCalls = ConcurrentHashMap.newKeySet<Call>()
+
+        fun cancelActiveCalls() {
+            val snapshot = activeCalls.toList()
+            for (call in snapshot) {
+                runCatching { call.cancel() }
+                activeCalls.remove(call)
+            }
+        }
 
         internal fun isYouTubeWebHost(url: String): Boolean {
             val host = url.toHttpUrlOrNull()?.host?.lowercase() ?: return false
@@ -118,19 +201,30 @@ class OkHttpDownloader(
             }
         }
 
-        clientProvider().newCall(requestBuilder.build()).execute().use { response ->
-            if (response.code == 429) {
-                throw ReCaptchaException("reCaptcha Challenge requested", url)
+        val boundedClient = clientProvider().newBuilder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(6, TimeUnit.SECONDS)
+            .build()
+        val call = boundedClient.newCall(requestBuilder.build())
+        activeCalls.add(call)
+        try {
+            call.execute().use { response ->
+                if (response.code == 429) {
+                    throw ReCaptchaException("reCaptcha Challenge requested", url)
+                }
+                val bodyString = response.body?.string()
+                val latestUrl = response.request.url.toString()
+                return Response(
+                    response.code,
+                    response.message,
+                    response.headers.toMultimap(),
+                    bodyString,
+                    latestUrl
+                )
             }
-            val bodyString = response.body?.string()
-            val latestUrl = response.request.url.toString()
-            return Response(
-                response.code,
-                response.message,
-                response.headers.toMultimap(),
-                bodyString,
-                latestUrl
-            )
+        } finally {
+            activeCalls.remove(call)
         }
     }
 }

@@ -1,5 +1,7 @@
 package io.redpotify.app.data.youtube
 
+import io.redpotify.app.core.diagnostics.PlaybackDiagnosticsLog
+import io.redpotify.app.core.network.NetworkFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -15,6 +17,7 @@ import okhttp3.Request
 import java.io.File
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 
 /**
@@ -164,6 +167,13 @@ class YouTubeCipherSolver(
         return results
     }
 
+    private fun fastClient(): OkHttpClient = NetworkFactory.stripRetryInterceptor(clientProvider())
+        .newBuilder()
+        .connectTimeout(3000, TimeUnit.MILLISECONDS)
+        .readTimeout(4000, TimeUnit.MILLISECONDS)
+        .callTimeout(5000, TimeUnit.MILLISECONDS)
+        .build()
+
     private suspend fun ensureProgram(forceRefresh: Boolean): CachedProgram? {
         if (!forceRefresh) {
             activeProgram?.let { return it }
@@ -172,16 +182,15 @@ class YouTubeCipherSolver(
             if (!forceRefresh) {
                 activeProgram?.let { return@withLock it }
             }
-            val (playerJs, hash) = withContext(Dispatchers.IO) {
-                fetchOrReadPlayerJs(forceRefresh)
-            } ?: return@withLock null
+            val (playerJs, hash) = fetchOrReadPlayerJs(forceRefresh) ?: return@withLock null
 
             val compiled = withContext(Dispatchers.Default) {
                 val prog = try {
                     PlayerProgram.compile(playerJs)
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    PlaybackDiagnosticsLog.logError("CIPHER_COMPILE_ERR", t)
                     null
                 }
                 val fallbackSts = prog?.signatureTimestamp
@@ -193,54 +202,80 @@ class YouTubeCipherSolver(
         }
     }
 
-    private fun fetchOrReadPlayerJs(forceRefresh: Boolean): Pair<String, String>? {
+    private suspend fun fetchOrReadPlayerJs(forceRefresh: Boolean): Pair<String, String>? {
         val dir = cipherCacheDir
         val metaFile = File(dir, "current_hash.txt")
         if (!forceRefresh && metaFile.exists()) {
-            runCatching {
-                val lines = metaFile.readLines()
-                if (lines.size >= 2) {
-                    val hash = lines[0].trim()
-                    val ts = lines[1].trim().toLongOrNull() ?: 0L
-                    val jsFile = File(dir, "player_$hash.js")
-                    if (hash.isNotEmpty() && (System.currentTimeMillis() - ts) < CACHE_TTL_MS && jsFile.exists()) {
-                        val text = jsFile.readText()
-                        if (text.length > 100_000) return Pair(text, hash)
+            val cached = withContext(Dispatchers.IO) {
+                runCatching {
+                    val lines = metaFile.readLines()
+                    if (lines.size >= 2) {
+                        val hash = lines[0].trim()
+                        val ts = lines[1].trim().toLongOrNull() ?: 0L
+                        val jsFile = File(dir, "player_$hash.js")
+                        if (hash.isNotEmpty() && (System.currentTimeMillis() - ts) < CACHE_TTL_MS && jsFile.exists()) {
+                            val text = jsFile.readText()
+                            if (text.length > 100_000) return@runCatching Pair(text, hash)
+                        }
                     }
-                }
+                    null
+                }.getOrNull()
             }
+            if (cached != null) return cached
         }
 
-        val client = clientProvider()
+        val startMs = System.currentTimeMillis()
+        val client = fastClient()
         val iframeReq = Request.Builder()
             .url(IFRAME_API_URL)
             .header("User-Agent", OkHttpDownloader.USER_AGENT)
             .build()
-        val hash = runCatching {
-            client.newCall(iframeReq).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                PLAYER_HASH_REGEX.find(resp.body?.string().orEmpty())?.groupValues?.getOrNull(1)
+        val hash = try {
+            client.awaitCancellableUse(iframeReq) { resp ->
+                if (!resp.isSuccessful) {
+                    PlaybackDiagnosticsLog.log("CIPHER_ERR", "iframe_api failed", httpCode = resp.code, durationMs = System.currentTimeMillis() - startMs)
+                    return@awaitCancellableUse null
+                }
+                val body = resp.body?.string().orEmpty()
+                PLAYER_HASH_REGEX.find(body)?.groupValues?.getOrNull(1)
             }
-        }.getOrNull() ?: return null
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            PlaybackDiagnosticsLog.logError("CIPHER_ERR", t)
+            null
+        } ?: return null
 
         val jsUrl = String.format(PLAYER_JS_TEMPLATE, hash)
         val jsReq = Request.Builder()
             .url(jsUrl)
             .header("User-Agent", OkHttpDownloader.USER_AGENT)
             .build()
-        val playerJs = runCatching {
-            client.newCall(jsReq).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                resp.body?.string().orEmpty().takeIf { it.length > 100_000 }
+        val playerJs = try {
+            client.awaitCancellableUse(jsReq) { resp ->
+                if (!resp.isSuccessful) {
+                    PlaybackDiagnosticsLog.log("CIPHER_ERR", "base.js failed", httpCode = resp.code, durationMs = System.currentTimeMillis() - startMs)
+                    return@awaitCancellableUse null
+                }
+                val body = resp.body?.string().orEmpty()
+                body.takeIf { it.length > 100_000 }
             }
-        }.getOrNull() ?: return null
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            PlaybackDiagnosticsLog.logError("CIPHER_ERR", t)
+            null
+        } ?: return null
 
-        runCatching {
-            if (!dir.exists()) dir.mkdirs()
-            dir.listFiles()?.filter { it.name.startsWith("player_") && it.name != "player_$hash.js" }?.forEach { it.delete() }
-            File(dir, "player_$hash.js").writeText(playerJs)
-            metaFile.writeText("$hash\n${System.currentTimeMillis()}")
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (!dir.exists()) dir.mkdirs()
+                dir.listFiles()?.filter { it.name.startsWith("player_") && it.name != "player_$hash.js" }?.forEach { it.delete() }
+                File(dir, "player_$hash.js").writeText(playerJs)
+                metaFile.writeText("$hash\n${System.currentTimeMillis()}")
+            }
         }
+        PlaybackDiagnosticsLog.log("CIPHER_OK", "Fetched player $hash", durationMs = System.currentTimeMillis() - startMs)
         return Pair(playerJs, hash)
     }
 

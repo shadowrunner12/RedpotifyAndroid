@@ -10,7 +10,9 @@ import androidx.media3.exoplayer.dash.manifest.DashManifestParser
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import io.redpotify.app.core.diagnostics.PlaybackDiagnosticsLog
 import io.redpotify.app.core.network.NetDiag
+import io.redpotify.app.core.network.NetworkFactory
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -85,16 +87,16 @@ object YouTubePlaybackHttp {
         rnParameterEnabled: Boolean
     ): OkHttpClient {
         return base.newBuilder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(18, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
             .addInterceptor { chain ->
                 val req = chain.request()
                 val host = req.url.host.lowercase()
-                if (!host.endsWith("googlevideo.com")) {
+                val isVideoPlayback = req.url.encodedPath.startsWith("/videoplayback")
+                if (!host.endsWith("googlevideo.com") && !isVideoPlayback) {
                     return@addInterceptor chain.proceed(req)
                 }
 
-                val isVideoPlayback = req.url.encodedPath.startsWith("/videoplayback")
                 var targetUrl = req.url.toString()
 
                 if (isVideoPlayback && rnParameterEnabled && !targetUrl.contains("&rn=") && !targetUrl.contains("?rn=")) {
@@ -150,7 +152,9 @@ object YouTubePlaybackHttp {
                     chain.proceed(buildAttempt(usePost = tryPostFirst))
                 } catch (e: IOException) {
                     if (isVideoPlayback) {
-                        NetDiag.lastFailure = "${e.javaClass.simpleName} ${e.message?.take(50).orEmpty()} dns=${NetDiag.resolvedFor(host)}"
+                        val detail = "${e.javaClass.simpleName} ${e.message?.take(50).orEmpty()} dns=${NetDiag.resolvedFor(host)}"
+                        NetDiag.lastFailure = detail
+                        PlaybackDiagnosticsLog.log("HTTP_ERR", detail, client = clientParam)
                     }
                     throw e
                 }
@@ -159,8 +163,14 @@ object YouTubePlaybackHttp {
                     response = chain.proceed(buildAttempt(usePost = false))
                 }
                 if (isVideoPlayback && !response.isSuccessful) {
-                    NetDiag.lastFailure = "HTTP ${response.code} c=$clientParam dns=${NetDiag.resolvedFor(host)}"
+                    val detail = "HTTP ${response.code} c=$clientParam urlIp=${req.url.queryParameter("ip") ?: "?"} dns=${NetDiag.resolvedFor(host)}"
+                    NetDiag.lastFailure = detail
+                    PlaybackDiagnosticsLog.log("VIDEO_HTTP", detail, client = clientParam, httpCode = response.code)
                 }
+                // Media3 OkHttpDataSource skips `dataSpec.position` bytes whenever response.code == 200
+                // and position > 0, assuming the server ignored Range and returned the full file.
+                // Because `&range=start-end` makes googlevideo return 200 with ONLY the slice bytes,
+                // normalize 200 -> 206 Partial Content so OkHttpDataSource sets bytesToSkip = 0.
                 if (removeRangeHeader && response.code == 200) {
                     return@addInterceptor response.newBuilder()
                         .code(206)
@@ -172,31 +182,65 @@ object YouTubePlaybackHttp {
             .build()
     }
 
+    private fun buildProbeClient(base: OkHttpClient, rangeAndRn: Boolean): OkHttpClient {
+        val noRetry = NetworkFactory.stripRetryInterceptor(base)
+        return buildClient(noRetry, rangeParameterEnabled = rangeAndRn, rnParameterEnabled = rangeAndRn)
+            .newBuilder()
+            .connectTimeout(2500, TimeUnit.MILLISECONDS)
+            .readTimeout(2500, TimeUnit.MILLISECONDS)
+            .callTimeout(3500, TimeUnit.MILLISECONDS)
+            .build()
+    }
+
+    private fun evaluateProbeResponse(resp: okhttp3.Response): Int {
+        if (resp.code !in 200..299) return resp.code
+        val ct = resp.header("Content-Type")?.lowercase().orEmpty()
+        if (ct.contains("vnd.yt-ump") || ct.startsWith("text/html") || ct.startsWith("text/plain")) {
+            return 415
+        }
+        val hasBytes = runCatching { resp.body?.source()?.request(1) == true }.getOrDefault(false)
+        return if (!hasBytes) 502 else resp.code
+    }
+
     /**
-     * Probes a candidate stream URL with a short timeout using a clean Range request,
-     * verifying HTTP 2xx, non-UMP/non-HTML Content-Type, and at least 1 readable media byte.
+     * Exact port of RedTube's probeStream:
+     * 1. Clean GET with `Range: bytes=0-1023` (returns 415 on UMP/HTML/text, 502 on empty body).
+     * 2. If not 2xx/415/502, falls back to `&range=0-1023` + `&rn=` + `POST {0x78, 0}` for DASH/web clients.
      */
     fun probeStream(base: OkHttpClient, url: String, userAgent: String): Int {
         registerStreamUserAgent(url, userAgent)
-        val probeClient = buildClient(base, rangeParameterEnabled = false, rnParameterEnabled = false)
-            .newBuilder()
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(4, TimeUnit.SECONDS)
-            .callTimeout(5, TimeUnit.SECONDS)
-            .build()
+        val probeClient = buildProbeClient(base, rangeAndRn = false)
         val req = Request.Builder()
             .url(url)
             .header("Range", "bytes=0-1023")
             .build()
-        return probeClient.newCall(req).execute().use { resp ->
-            if (resp.code !in 200..299) return@use resp.code
-            val ct = resp.header("Content-Type")?.lowercase().orEmpty()
-            if (ct.contains("vnd.yt-ump") || ct.startsWith("text/html") || ct.startsWith("text/plain")) {
-                return@use 415
-            }
-            val hasBytes = runCatching { resp.body?.source()?.request(1) == true }.getOrDefault(false)
-            if (hasBytes) resp.code else 403
-        }
+        val firstCode = probeClient.newCall(req).execute().use { evaluateProbeResponse(it) }
+        if (firstCode in 200..299 || firstCode == 415 || firstCode == 502) return firstCode
+
+        val dashProbeClient = buildProbeClient(base, rangeAndRn = true)
+        val dashReq = Request.Builder()
+            .url(url)
+            .header("Range", "bytes=0-1023")
+            .build()
+        return dashProbeClient.newCall(dashReq).execute().use { evaluateProbeResponse(it) }
+    }
+
+    suspend fun probeStreamCancellable(base: OkHttpClient, url: String, userAgent: String): Int {
+        registerStreamUserAgent(url, userAgent)
+        val probeClient = buildProbeClient(base, rangeAndRn = false)
+        val req = Request.Builder()
+            .url(url)
+            .header("Range", "bytes=0-1023")
+            .build()
+        val firstCode = probeClient.awaitCancellableUse(req) { evaluateProbeResponse(it) }
+        if (firstCode in 200..299 || firstCode == 415 || firstCode == 502) return firstCode
+
+        val dashProbeClient = buildProbeClient(base, rangeAndRn = true)
+        val dashReq = Request.Builder()
+            .url(url)
+            .header("Range", "bytes=0-1023")
+            .build()
+        return dashProbeClient.awaitCancellableUse(dashReq) { evaluateProbeResponse(it) }
     }
 
     @OptIn(UnstableApi::class)
@@ -204,10 +248,11 @@ object YouTubePlaybackHttp {
         option: AudioStreamOption,
         mediaItem: MediaItem,
         dashDataSourceFactory: DataSource.Factory,
-        progressiveDataSourceFactory: DataSource.Factory
+        progressiveDataSourceFactory: DataSource.Factory,
+        forceProgressive: Boolean = false
     ): MediaSource {
         option.userAgent?.let { registerStreamUserAgent(option.url, it) }
-        val manifestXml = option.dashManifestXml
+        val manifestXml = if (forceProgressive) null else option.dashManifestXml
         if (!manifestXml.isNullOrBlank()) {
             val parsed = runCatching {
                 DashManifestParser().parse(Uri.parse(option.url), manifestXml.byteInputStream())

@@ -21,6 +21,8 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import io.redpotify.app.core.diagnostics.PlaybackDiagnosticsLog
+import io.redpotify.app.core.network.NetDiag
 import io.redpotify.app.core.network.NetworkFactory
 import io.redpotify.app.core.network.NetworkMonitor
 import io.redpotify.app.data.lyrics.LrclibClient
@@ -40,6 +42,8 @@ import io.redpotify.app.domain.model.AudioCandidate
 import io.redpotify.app.domain.model.AudioQuality
 import io.redpotify.app.domain.model.LyricsData
 import io.redpotify.app.domain.model.SpotifyTrack
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -52,6 +56,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 
@@ -86,17 +91,23 @@ class PlayerController(
     private val sponsorBlockClient: SponsorBlockClient
 ) {
     private val appContext = context.applicationContext
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scopeExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        PlaybackDiagnosticsLog.logError("PLAYER_SCOPE_ERR", throwable)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + scopeExceptionHandler)
     private val queueManager = QueueManager()
     private val sponsorBlockHandler = SponsorBlockHandler()
     private val stateStore = PlaybackStateStore(appContext)
+    private val bufferingWatchdog = BufferingWatchdog(initialThresholdTicks = 10, rebufferThresholdTicks = 12)
     val audioEffects = AudioEffectsManager()
 
     private val playGen = AtomicLong(0L)
     private var currentSettings = AppSettings()
     private var activeStreams: ResolvedAudioStreams? = null
     private var activeStreamOption: AudioStreamOption? = null
+    private var activeForceProgressive = false
     private val failedUrls = mutableSetOf<String>()
+    private val dashRetriedProgressiveUrls = mutableSetOf<String>()
     private var retried403ForTrackId: String? = null
     private var rotatedFamilyForTrackId: String? = null
     private var loadJob: Job? = null
@@ -106,17 +117,21 @@ class PlayerController(
     private var autoplayInFlight = false
     private var wasPlayingBeforeDisconnect = false
 
-    // Size-limited LRU streaming cache
+    // Size-limited LRU streaming cache (gracefully falls back to uncached if locked/corrupt)
     private val cacheDir = File(appContext.cacheDir, "media3_audio_cache")
-    private val simpleCache: SimpleCache by lazy {
-        SimpleCache(
-            cacheDir,
-            LeastRecentlyUsedCacheEvictor(512L * 1024L * 1024L),
-            StandaloneDatabaseProvider(appContext)
-        )
+    private val simpleCache: SimpleCache? by lazy {
+        runCatching {
+            SimpleCache(
+                cacheDir,
+                LeastRecentlyUsedCacheEvictor(512L * 1024L * 1024L),
+                StandaloneDatabaseProvider(appContext)
+            )
+        }.onFailure {
+            PlaybackDiagnosticsLog.logError("CACHE_ERR", it)
+        }.getOrNull()
     }
 
-    private fun buildProgressiveDataSourceFactory(): CacheDataSource.Factory {
+    private fun buildProgressiveDataSourceFactory(): androidx.media3.datasource.DataSource.Factory {
         val upstream = OkHttpDataSource.Factory(
             YouTubePlaybackHttp.buildClient(
                 networkFactory.audioClient(),
@@ -124,8 +139,9 @@ class PlayerController(
                 rnParameterEnabled = true
             )
         ).setUserAgent(OkHttpDownloader.USER_AGENT)
+        val cache = simpleCache ?: return upstream
         return CacheDataSource.Factory()
-            .setCache(simpleCache)
+            .setCache(cache)
             .setUpstreamDataSourceFactory(upstream)
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
     }
@@ -179,19 +195,31 @@ class PlayerController(
     init {
         exoPlayer.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                PlaybackDiagnosticsLog.log("EXO_PLAYING", "isPlaying=$isPlaying pos=${exoPlayer.currentPosition}ms")
                 _uiState.update { it.copy(isPlaying = isPlaying) }
                 if (isPlaying) {
+                    bufferingWatchdog.reset()
                     ensureForegroundServiceStarted()
-                    audioEffects.attach(
-                        sessionId = exoPlayer.audioSessionId,
-                        eqEnabled = currentSettings.equalizerEnabled,
-                        savedLevelsMb = currentSettings.equalizerBandLevelsMb,
-                        loudnessEnabled = currentSettings.loudnessNormalization
-                    )
+                    runCatching {
+                        audioEffects.attach(
+                            sessionId = exoPlayer.audioSessionId,
+                            eqEnabled = currentSettings.equalizerEnabled,
+                            savedLevelsMb = currentSettings.equalizerBandLevelsMb,
+                            loudnessEnabled = currentSettings.loudnessNormalization
+                        )
+                    }.onFailure { PlaybackDiagnosticsLog.logError("FX_ERR", it) }
                 }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                val stateName = when (playbackState) {
+                    Player.STATE_IDLE -> "IDLE"
+                    Player.STATE_BUFFERING -> "BUFFERING"
+                    Player.STATE_READY -> "READY"
+                    Player.STATE_ENDED -> "ENDED"
+                    else -> playbackState.toString()
+                }
+                PlaybackDiagnosticsLog.log("EXO_STATE", "state=$stateName pwr=${exoPlayer.playWhenReady} pos=${exoPlayer.currentPosition}ms")
                 val dur = exoPlayer.duration.coerceAtLeast(0L)
                 _uiState.update {
                     it.copy(
@@ -200,9 +228,11 @@ class PlayerController(
                     )
                 }
                 if (playbackState == Player.STATE_READY) {
+                    bufferingWatchdog.reset()
                     _uiState.update { it.copy(isLoading = false, errorMessage = null) }
                 }
                 if (playbackState == Player.STATE_ENDED) {
+                    bufferingWatchdog.reset()
                     handleTrackEnded()
                 }
             }
@@ -214,112 +244,169 @@ class PlayerController(
 
         // Observe settings changes
         scope.launch {
-            settingsRepository.settingsFlow.collect { s ->
-                currentSettings = s
-                sponsorBlockHandler.updateCategories(if (s.sponsorBlockEnabled) s.sponsorBlockCategories else emptySet())
-                audioEffects.applySettings(s.equalizerEnabled, s.equalizerBandLevelsMb, s.loudnessNormalization)
+            try {
+                settingsRepository.settingsFlow.collect { s ->
+                    currentSettings = s
+                    sponsorBlockHandler.updateCategories(if (s.sponsorBlockEnabled) s.sponsorBlockCategories else emptySet())
+                    runCatching {
+                        audioEffects.applySettings(s.equalizerEnabled, s.equalizerBandLevelsMb, s.loudnessNormalization)
+                    }.onFailure { PlaybackDiagnosticsLog.logError("FX_APPLY_ERR", it) }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                PlaybackDiagnosticsLog.logError("PLAYER_SETTINGS_ERR", t)
             }
         }
 
         // Auto-resume playback after network switch (Wi-Fi <-> Mobile <-> VPN)
         scope.launch {
-            networkMonitor.networkChangedEvents.collect { net ->
-                if (!net.isConnected) {
-                    if (exoPlayer.isPlaying && !_uiState.value.isOfflinePlayback) {
-                        wasPlayingBeforeDisconnect = true
-                    }
-                } else {
-                    networkFactory.resetConnections()
-                    val st = _uiState.value
-                    if (st.currentTrack != null && !st.isOfflinePlayback &&
-                        (wasPlayingBeforeDisconnect || st.errorMessage != null || exoPlayer.playbackState == Player.STATE_IDLE)
-                    ) {
-                        wasPlayingBeforeDisconnect = false
-                        retryCurrent(forceRefreshStream = true)
+            try {
+                networkMonitor.networkChangedEvents.collect { net ->
+                    if (!net.isConnected) {
+                        if (exoPlayer.isPlaying && !_uiState.value.isOfflinePlayback) {
+                            wasPlayingBeforeDisconnect = true
+                        }
+                    } else {
+                        networkFactory.resetConnections()
+                        val st = _uiState.value
+                        if (st.currentTrack != null && !st.isOfflinePlayback &&
+                            (wasPlayingBeforeDisconnect || st.errorMessage != null || exoPlayer.playbackState == Player.STATE_IDLE)
+                        ) {
+                            wasPlayingBeforeDisconnect = false
+                            PlaybackDiagnosticsLog.log("NET_SWITCH", "Auto-retrying current track after network change")
+                            retryCurrent(forceRefreshStream = true)
+                        }
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                PlaybackDiagnosticsLog.logError("PLAYER_NET_ERR", t)
             }
         }
 
-        // Position ticker + SponsorBlock + optional crossfade + periodic state persistence
+        // Position ticker + SponsorBlock + optional crossfade + buffering stall watchdog + state persistence
         scope.launch {
             var persistTicks = 0
             while (isActive) {
-                if (exoPlayer.isPlaying) {
-                    val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-                    val buf = exoPlayer.bufferedPosition.coerceAtLeast(pos)
-                    val dur = exoPlayer.duration.coerceAtLeast(_uiState.value.durationMs)
-                    _positionMs.value = pos
-                    _bufferedPositionMs.value = buf
+                try {
+                    if (exoPlayer.isPlaying) {
+                        bufferingWatchdog.reset()
+                        val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        val buf = exoPlayer.bufferedPosition.coerceAtLeast(pos)
+                        val dur = exoPlayer.duration.coerceAtLeast(_uiState.value.durationMs)
+                        _positionMs.value = pos
+                        _bufferedPositionMs.value = buf
 
-                    // SponsorBlock auto-skip
-                    if (currentSettings.sponsorBlockEnabled) {
-                        sponsorBlockHandler.checkPosition(pos)?.let { action ->
-                            exoPlayer.seekTo(action.toPositionMs)
-                            _positionMs.value = action.toPositionMs
-                            _uiState.update { it.copy(lastSkippedCategory = action.segment.category) }
+                        // SponsorBlock auto-skip
+                        if (currentSettings.sponsorBlockEnabled) {
+                            sponsorBlockHandler.checkPosition(pos)?.let { action ->
+                                exoPlayer.seekTo(action.toPositionMs)
+                                _positionMs.value = action.toPositionMs
+                                _uiState.update { it.copy(lastSkippedCategory = action.segment.category) }
+                            }
                         }
-                    }
 
-                    // Optional crossfade volume ramp near end of track
-                    val cfMs = currentSettings.crossfadeSeconds * 1000L
-                    if (cfMs > 0L && dur > cfMs * 2) {
-                        val remaining = dur - pos
-                        val targetVol = when {
-                            remaining in 1..cfMs -> (remaining.toFloat() / cfMs.toFloat()).coerceIn(0.08f, 1f)
-                            pos in 0..cfMs -> (pos.toFloat() / cfMs.toFloat()).coerceIn(0.2f, 1f)
-                            else -> 1f
+                        // Optional crossfade volume ramp near end of track
+                        val cfMs = currentSettings.crossfadeSeconds * 1000L
+                        if (cfMs > 0L && dur > cfMs * 2) {
+                            val remaining = dur - pos
+                            val targetVol = when {
+                                remaining in 1..cfMs -> (remaining.toFloat() / cfMs.toFloat()).coerceIn(0.08f, 1f)
+                                pos in 0..cfMs -> (pos.toFloat() / cfMs.toFloat()).coerceIn(0.2f, 1f)
+                                else -> 1f
+                            }
+                            if (kotlin.math.abs(exoPlayer.volume - targetVol) > 0.04f) {
+                                exoPlayer.volume = targetVol
+                            }
+                        } else if (exoPlayer.volume != 1f) {
+                            exoPlayer.volume = 1f
                         }
-                        if (kotlin.math.abs(exoPlayer.volume - targetVol) > 0.04f) {
-                            exoPlayer.volume = targetVol
-                        }
-                    } else if (exoPlayer.volume != 1f) {
-                        exoPlayer.volume = 1f
-                    }
 
-                    persistTicks++
-                    if (persistTicks >= 16) {
-                        persistTicks = 0
-                        launch(Dispatchers.IO) { stateStore.save(queueManager.snapshot(), pos) }
+                        persistTicks++
+                        if (persistTicks >= 16) {
+                            persistTicks = 0
+                            launch(Dispatchers.IO) {
+                                runCatching { stateStore.save(queueManager.snapshot(), pos) }
+                            }
+                        }
+                        delay(250L)
+                    } else {
+                        val st = _uiState.value
+                        val stalled = bufferingWatchdog.onTick(
+                            isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
+                            playWhenReady = exoPlayer.playWhenReady,
+                            isPlaying = false,
+                            isOffline = st.isOfflinePlayback,
+                            hasStream = activeStreams != null,
+                            hasError = st.errorMessage != null,
+                            currentPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        )
+                        if (stalled) {
+                            handleBufferingStall()
+                        }
+                        delay(1000L)
                     }
-                    delay(250L)
-                } else {
-                    delay(600L)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    PlaybackDiagnosticsLog.logError("TICKER_ERR", t)
+                    delay(1000L)
                 }
             }
         }
 
         // Restore last queue & track on startup (paused, ready to resume)
         scope.launch {
-            val restored = withContext(Dispatchers.IO) { stateStore.load() } ?: return@launch
-            queueManager.restore(restored.queue)
-            val track = queueManager.currentTrack() ?: return@launch
-            _uiState.update {
-                it.copy(
-                    currentTrack = track,
-                    queue = queueManager.snapshot(),
-                    durationMs = track.durationMs
-                )
+            try {
+                val restored = withContext(Dispatchers.IO) { stateStore.load() } ?: return@launch
+                queueManager.restore(restored.queue)
+                val track = queueManager.currentTrack() ?: return@launch
+                _uiState.update {
+                    it.copy(
+                        currentTrack = track,
+                        queue = queueManager.snapshot(),
+                        durationMs = track.durationMs
+                    )
+                }
+                _positionMs.value = restored.positionMs
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                PlaybackDiagnosticsLog.logError("RESTORE_ERR", t)
             }
-            _positionMs.value = restored.positionMs
         }
     }
 
     private var mediaControllerFuture: com.google.common.util.concurrent.ListenableFuture<androidx.media3.session.MediaController>? = null
 
     private fun ensureForegroundServiceStarted() {
-        runCatching {
+        try {
             val intent = Intent(appContext, PlaybackService::class.java)
             appContext.startService(intent)
+        } catch (t: Throwable) {
+            PlaybackDiagnosticsLog.logError("SVC_START_ERR", t)
         }
         if (mediaControllerFuture == null) {
-            runCatching {
+            try {
                 val token = androidx.media3.session.SessionToken(
                     appContext,
                     android.content.ComponentName(appContext, PlaybackService::class.java)
                 )
-                mediaControllerFuture = androidx.media3.session.MediaController.Builder(appContext, token)
+                val future = androidx.media3.session.MediaController.Builder(appContext, token)
                     .buildAsync()
+                future.addListener({
+                    runCatching { future.get() }
+                        .onFailure {
+                            PlaybackDiagnosticsLog.logError("MC_BIND_ERR", it)
+                            mediaControllerFuture = null
+                        }
+                }, androidx.core.content.ContextCompat.getMainExecutor(appContext))
+                mediaControllerFuture = future
+            } catch (t: Throwable) {
+                PlaybackDiagnosticsLog.logError("MC_ERR", t)
+                mediaControllerFuture = null
             }
         }
     }
@@ -438,14 +525,20 @@ class PlayerController(
         }
         val endMs = System.currentTimeMillis() + minutes * 60_000L
         sleepTimerJob = scope.launch {
-            while (isActive) {
-                val rem = (endMs - System.currentTimeMillis()).coerceAtLeast(0L)
-                _uiState.update { it.copy(sleepTimerRemainingMs = rem) }
-                if (rem <= 0L) {
-                    exoPlayer.pause()
-                    break
+            try {
+                while (isActive) {
+                    val rem = (endMs - System.currentTimeMillis()).coerceAtLeast(0L)
+                    _uiState.update { it.copy(sleepTimerRemainingMs = rem) }
+                    if (rem <= 0L) {
+                        exoPlayer.pause()
+                        break
+                    }
+                    delay(1000L)
                 }
-                delay(1000L)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                PlaybackDiagnosticsLog.logError("SLEEP_ERR", t)
             }
         }
     }
@@ -453,10 +546,17 @@ class PlayerController(
     /** Applies a permanent manual YouTube match override ("Wrong song?" picker) and replays immediately. */
     fun applyManualMatchOverride(track: SpotifyTrack, candidate: AudioCandidate) {
         scope.launch {
-            repository.saveTrackMatch(track.id, candidate, isManual = true)
-            extractor.invalidateStream(candidate.videoId)
-            if (_uiState.value.currentTrack?.id == track.id) {
-                loadAndPlayTrack(track, startPositionMs = 0L, autoPlay = true, forceRefreshStream = true)
+            try {
+                repository.saveTrackMatch(track.id, candidate, isManual = true)
+                extractor.invalidateStream(candidate.videoId)
+                if (_uiState.value.currentTrack?.id == track.id) {
+                    loadAndPlayTrack(track, startPositionMs = 0L, autoPlay = true, forceRefreshStream = true)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                PlaybackDiagnosticsLog.logError("OVERRIDE_ERR", t)
+                _uiState.update { it.copy(errorMessage = "Could not save track match: ${t.message}") }
             }
         }
     }
@@ -468,9 +568,10 @@ class PlayerController(
     }
 
     fun clearStreamCache(): Long {
-        val sizeBefore = cacheDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        val sizeBefore = runCatching { cacheDir.walkTopDown().filter { it.isFile }.sumOf { it.length() } }.getOrDefault(0L)
         runCatching {
-            simpleCache.keys.toList().forEach { simpleCache.removeResource(it) }
+            val cache = simpleCache ?: return@runCatching
+            cache.keys.toList().forEach { cache.removeResource(it) }
         }
         return sizeBefore
     }
@@ -480,7 +581,7 @@ class PlayerController(
 
     private fun effectiveQuality(): AudioQuality {
         if (currentSettings.dataSaver) return AudioQuality.LOW
-        val isWifi = networkMonitor.readCurrentStatus().isWifi
+        val isWifi = runCatching { networkMonitor.readCurrentStatus().isWifi }.getOrDefault(true)
         return if (isWifi) currentSettings.wifiQuality else currentSettings.mobileQuality
     }
 
@@ -494,13 +595,22 @@ class PlayerController(
         loadJob?.cancel()
         preloadJob?.cancel()
         lyricsJob?.cancel()
+        extractor.cancelInFlight()
+        bufferingWatchdog.reset()
         sponsorBlockHandler.clear()
         failedUrls.clear()
+        dashRetriedProgressiveUrls.clear()
         activeStreams = null
         activeStreamOption = null
+        activeForceProgressive = false
 
-        exoPlayer.stop()
-        exoPlayer.volume = 1f
+        runCatching {
+            exoPlayer.playWhenReady = false
+            exoPlayer.stop()
+            exoPlayer.clearMediaItems()
+            exoPlayer.volume = 1f
+        }.onFailure { PlaybackDiagnosticsLog.logError("EXO_RESET_ERR", it) }
+
         _positionMs.value = startPositionMs
         _uiState.update {
             it.copy(
@@ -516,132 +626,184 @@ class PlayerController(
                 isOfflinePlayback = false
             )
         }
+        PlaybackDiagnosticsLog.log("LOAD_START", "track=${track.id} name=${track.name.take(40)} force=$forceRefreshStream")
 
-        // Load lyrics concurrently
+        // Load lyrics concurrently (never fatal)
         lyricsJob = scope.launch {
-            val cached = repository.getCachedLyrics(track.id)
-            val lyrics = cached ?: lrclibClient.fetchLyrics(
-                trackName = track.name,
-                artistName = track.artists.firstOrNull().orEmpty(),
-                albumName = track.albumName,
-                durationMs = track.durationMs
-            )?.also { repository.saveCachedLyrics(track.id, it) }
-            if (playGen.get() == myGen) {
-                _uiState.update { it.copy(lyrics = lyrics, lyricsLoading = false) }
+            try {
+                val cached = repository.getCachedLyrics(track.id)
+                val lyrics = cached ?: lrclibClient.fetchLyrics(
+                    trackName = track.name,
+                    artistName = track.artists.firstOrNull().orEmpty(),
+                    albumName = track.albumName,
+                    durationMs = track.durationMs
+                )?.also { repository.saveCachedLyrics(track.id, it) }
+                if (playGen.get() == myGen) {
+                    _uiState.update { it.copy(lyrics = lyrics, lyricsLoading = false) }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                PlaybackDiagnosticsLog.logError("LYRICS_ERR", t)
+                if (playGen.get() == myGen) {
+                    _uiState.update { it.copy(lyricsLoading = false) }
+                }
             }
         }
 
         loadJob = scope.launch {
-            // 1. Offline-first check
-            val offline = withContext(Dispatchers.IO) { repository.db.downloadDao().getById(track.id) }
-            if (offline != null && offline.status == "COMPLETED" && offline.filePath.isNotBlank()) {
-                val localFile = File(offline.filePath)
-                if (localFile.exists() && localFile.length() > 4096L) {
-                    if (playGen.get() != myGen) return@launch
-                    val mediaItem = buildMediaItem(track, Uri.fromFile(localFile))
-                    val source = ProgressiveMediaSource.Factory(localDataSourceFactory).createMediaSource(mediaItem)
-                    exoPlayer.setMediaSource(source, startPositionMs)
-                    exoPlayer.prepare()
-                    exoPlayer.playWhenReady = autoPlay
-                    _uiState.update {
-                        it.copy(
-                            isOfflinePlayback = true,
-                            matchedSourceLabel = "Offline • ${offline.quality}",
-                            isLoading = false
-                        )
-                    }
-                    launch(Dispatchers.IO) {
-                        repository.recordPlay(track)
-                        stateStore.save(queueManager.snapshot(), startPositionMs)
-                    }
-                    scheduleGaplessPreload(myGen)
-                    return@launch
-                }
-            }
-
-            // 2. Resolve YouTube videoId (saved override/auto match or fresh search)
-            var savedMatch = repository.getTrackMatch(track.id)
-            if (savedMatch != null && !TrackMatcher.isValidYouTubeVideoId(savedMatch.videoId)) {
-                repository.deleteAutoTrackMatch(track.id)
-                savedMatch = null
-            }
-
-            var videoId = savedMatch?.videoId
-            var sourceTitle = savedMatch?.title
-            if (videoId == null) {
-                val candidates = kotlinx.coroutines.withTimeoutOrNull(18_000L) {
-                    extractor.searchCandidates(track)
-                }.orEmpty()
-                val best = TrackMatcher.pickBestCandidate(track, candidates)
-                if (best == null) {
-                    if (playGen.get() == myGen) {
+            val overallStartMs = System.currentTimeMillis()
+            try {
+                // 1. Offline-first check
+                val offline = withContext(Dispatchers.IO) { repository.db.downloadDao().getById(track.id) }
+                if (offline != null && offline.status == "COMPLETED" && offline.filePath.isNotBlank()) {
+                    val localFile = File(offline.filePath)
+                    if (localFile.exists() && localFile.length() > 4096L) {
+                        if (playGen.get() != myGen) return@launch
+                        val mediaItem = buildMediaItem(track, Uri.fromFile(localFile))
+                        val source = ProgressiveMediaSource.Factory(localDataSourceFactory).createMediaSource(mediaItem)
+                        exoPlayer.setMediaSource(source, startPositionMs)
+                        exoPlayer.prepare()
+                        exoPlayer.playWhenReady = autoPlay
                         _uiState.update {
                             it.copy(
-                                isLoading = false,
-                                isBuffering = false,
-                                errorMessage = "No matching YouTube audio found. Tap 'Wrong song?' to pick manually."
+                                isOfflinePlayback = true,
+                                matchedSourceLabel = "Offline • ${offline.quality}",
+                                isLoading = false
                             )
                         }
+                        PlaybackDiagnosticsLog.log("OFFLINE_PLAY", "track=${track.id} file=${localFile.name}")
+                        launch(Dispatchers.IO) {
+                            runCatching {
+                                repository.recordPlay(track)
+                                stateStore.save(queueManager.snapshot(), startPositionMs)
+                            }.onFailure { PlaybackDiagnosticsLog.logError("RECORD_PLAY_ERR", it) }
+                        }
+                        scheduleGaplessPreload(myGen)
+                        return@launch
+                    }
+                }
+
+                // 2. Resolve YouTube videoId (saved override/auto match or fast bounded search <= 6s)
+                var savedMatch = repository.getTrackMatch(track.id)
+                if (savedMatch != null && !TrackMatcher.isValidYouTubeVideoId(savedMatch.videoId)) {
+                    repository.deleteAutoTrackMatch(track.id)
+                    savedMatch = null
+                }
+
+                var videoId = savedMatch?.videoId
+                var sourceTitle = savedMatch?.title
+                if (videoId == null) {
+                    val searchStartMs = System.currentTimeMillis()
+                    val candidates = withTimeoutOrNull(6_000L) {
+                        extractor.searchCandidates(track)
+                    }.orEmpty()
+                    val best = TrackMatcher.pickBestCandidate(track, candidates)
+                    PlaybackDiagnosticsLog.log(
+                        "MATCH",
+                        "candidates=${candidates.size} best=${best?.videoId ?: "none"}",
+                        durationMs = System.currentTimeMillis() - searchStartMs
+                    )
+                    if (best == null) {
+                        if (playGen.get() == myGen) {
+                            _uiState.update {
+                                it.copy(
+                                    isLoading = false,
+                                    isBuffering = false,
+                                    errorMessage = "No matching YouTube audio found. Tap 'Wrong song?' to pick manually."
+                                )
+                            }
+                        }
+                        return@launch
+                    }
+                    videoId = best.videoId
+                    sourceTitle = best.title
+                    repository.saveTrackMatch(track.id, best, isManual = false)
+                }
+
+                if (playGen.get() != myGen) return@launch
+
+                // Fetch SponsorBlock segments in parallel (never fatal)
+                if (currentSettings.sponsorBlockEnabled) {
+                    launch {
+                        try {
+                            val segs = sponsorBlockClient.getSegments(videoId, currentSettings.sponsorBlockCategories)
+                            if (playGen.get() == myGen) {
+                                sponsorBlockHandler.setSegments(segs, currentSettings.sponsorBlockCategories)
+                                _uiState.update { it.copy(sponsorSegments = segs) }
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            PlaybackDiagnosticsLog.logError("SB_ERR", t)
+                        }
+                    }
+                }
+
+                // 3. Extract playable audio streams inside remaining 20s total budget
+                val elapsedMs = System.currentTimeMillis() - overallStartMs
+                val remainingBudgetMs = (YouTubeAudioExtractor.DEFAULT_TOTAL_BUDGET_MS - elapsedMs)
+                    .coerceIn(4_000L, YouTubeAudioExtractor.DEFAULT_TOTAL_BUDGET_MS)
+                val streamResult = withTimeoutOrNull(remainingBudgetMs + 500L) {
+                    extractor.resolveAudioStreams(
+                        videoId = videoId,
+                        forceRefresh = forceRefreshStream,
+                        totalBudgetMs = remainingBudgetMs
+                    )
+                } ?: run {
+                    extractor.cancelInFlight()
+                    Result.failure(IllegalStateException("Timed out extracting audio stream from YouTube (20s limit). Tap Retry."))
+                }
+                if (playGen.get() != myGen) return@launch
+
+                val resolved = streamResult.getOrElse { err ->
+                    if (savedMatch != null && !savedMatch.isManualOverride) {
+                        runCatching { repository.deleteAutoTrackMatch(track.id) }
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            isBuffering = false,
+                            errorMessage = err.message ?: "Failed to extract audio stream"
+                        )
                     }
                     return@launch
                 }
-                videoId = best.videoId
-                sourceTitle = best.title
-                repository.saveTrackMatch(track.id, best, isManual = false)
-            }
 
-            if (playGen.get() != myGen) return@launch
-
-            // Fetch SponsorBlock segments in parallel
-            if (currentSettings.sponsorBlockEnabled) {
-                launch {
-                    val segs = sponsorBlockClient.getSegments(videoId, currentSettings.sponsorBlockCategories)
-                    if (playGen.get() == myGen) {
-                        sponsorBlockHandler.setSegments(segs, currentSettings.sponsorBlockCategories)
-                        _uiState.update { it.copy(sponsorSegments = segs) }
-                    }
-                }
-            }
-
-            // 3. Extract playable audio streams (bounded timeout so UI can never hang forever)
-            val streamResult = kotlinx.coroutines.withTimeoutOrNull(35_000L) {
-                extractor.resolveAudioStreams(videoId, forceRefresh = forceRefreshStream)
-            } ?: Result.failure(IllegalStateException("Timed out extracting audio stream from YouTube. Tap Retry."))
-            if (playGen.get() != myGen) return@launch
-
-            val resolved = streamResult.getOrElse { err ->
-                // If auto-matched video failed, evict it once and try next search candidate
-                if (savedMatch != null && !savedMatch.isManualOverride) {
-                    repository.deleteAutoTrackMatch(track.id)
-                }
+                activeStreams = resolved
+                val chosen = resolved.pickForQuality(effectiveQuality())
                 _uiState.update {
                     it.copy(
                         isLoading = false,
-                        isBuffering = false,
-                        errorMessage = err.message ?: "Failed to extract audio stream"
+                        isBuffering = true,
+                        matchedVideoId = videoId,
+                        matchedSourceLabel = "${chosen?.bitrateKbps ?: 128} kbps • ${sourceTitle ?: resolved.title}"
                     )
                 }
-                return@launch
-            }
 
-            activeStreams = resolved
-            val chosen = resolved.pickForQuality(effectiveQuality())
-            _uiState.update {
-                it.copy(
-                    isLoading = false,
-                    isBuffering = true,
-                    matchedVideoId = videoId,
-                    matchedSourceLabel = "${chosen?.bitrateKbps ?: 128} kbps • ${sourceTitle ?: resolved.title}"
-                )
-            }
+                prepareStream(track, resolved, chosen, startPositionMs, autoPlay)
 
-            prepareStream(track, resolved, chosen, startPositionMs, autoPlay)
-
-            launch(Dispatchers.IO) {
-                repository.recordPlay(track)
-                stateStore.save(queueManager.snapshot(), startPositionMs)
+                launch(Dispatchers.IO) {
+                    runCatching {
+                        repository.recordPlay(track)
+                        stateStore.save(queueManager.snapshot(), startPositionMs)
+                    }.onFailure { PlaybackDiagnosticsLog.logError("RECORD_PLAY_ERR", it) }
+                }
+                scheduleGaplessPreload(myGen)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                PlaybackDiagnosticsLog.logError("LOAD_ERR", t)
+                if (playGen.get() == myGen) {
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            isBuffering = false,
+                            errorMessage = "Playback failed: ${t.message ?: t.javaClass.simpleName}"
+                        )
+                    }
+                }
             }
-            scheduleGaplessPreload(myGen)
         }
     }
 
@@ -650,44 +812,132 @@ class PlayerController(
         resolved: ResolvedAudioStreams,
         option: AudioStreamOption?,
         startPositionMs: Long,
-        autoPlay: Boolean
+        autoPlay: Boolean,
+        forceProgressive: Boolean = false
     ) {
         ensureForegroundServiceStarted()
-        if (option != null) {
-            activeStreamOption = option
-            val mediaItem = buildMediaItem(track, Uri.parse(option.url))
-            val source = YouTubePlaybackHttp.createAudioMediaSource(
-                option = option,
-                mediaItem = mediaItem,
-                dashDataSourceFactory = buildDashDataSourceFactory(),
-                progressiveDataSourceFactory = buildProgressiveDataSourceFactory()
+        bufferingWatchdog.reset()
+        activeForceProgressive = forceProgressive
+        try {
+            if (option != null) {
+                activeStreamOption = option
+                val mode = if (!forceProgressive && !option.dashManifestXml.isNullOrBlank()) "DASH" else "PROG"
+                PlaybackDiagnosticsLog.log(
+                    "PREPARE",
+                    "mode=$mode ${option.bitrateKbps}kbps ${option.mimeType} start=${startPositionMs}ms",
+                    client = extractor.lastWorkingClient
+                )
+                val mediaItem = buildMediaItem(track, Uri.parse(option.url))
+                val source = YouTubePlaybackHttp.createAudioMediaSource(
+                    option = option,
+                    mediaItem = mediaItem,
+                    dashDataSourceFactory = buildDashDataSourceFactory(),
+                    progressiveDataSourceFactory = buildProgressiveDataSourceFactory(),
+                    forceProgressive = forceProgressive
+                )
+                exoPlayer.setMediaSource(source, startPositionMs)
+                exoPlayer.prepare()
+                exoPlayer.playWhenReady = autoPlay
+            } else if (!resolved.hlsUrl.isNullOrBlank()) {
+                activeStreamOption = null
+                PlaybackDiagnosticsLog.log("PREPARE", "mode=HLS start=${startPositionMs}ms", client = extractor.lastWorkingClient)
+                val mediaItem = buildMediaItem(track, Uri.parse(resolved.hlsUrl))
+                val source = YouTubePlaybackHttp.createHlsMediaSource(mediaItem, buildHlsDataSourceFactory())
+                exoPlayer.setMediaSource(source, startPositionMs)
+                exoPlayer.prepare()
+                exoPlayer.playWhenReady = autoPlay
+            } else {
+                _uiState.update { it.copy(isLoading = false, isBuffering = false, errorMessage = "No playable audio stream.") }
+            }
+        } catch (t: Throwable) {
+            PlaybackDiagnosticsLog.logError("PREPARE_ERR", t)
+            _uiState.update {
+                it.copy(
+                    isLoading = false,
+                    isBuffering = false,
+                    errorMessage = "Could not start stream: ${t.message ?: t.javaClass.simpleName}"
+                )
+            }
+        }
+    }
+
+    private fun handleBufferingStall() {
+        val track = _uiState.value.currentTrack ?: return
+        val details = activeStreams
+        val resumePos = exoPlayer.currentPosition.coerceAtLeast(0L)
+        val currentOpt = activeStreamOption
+        PlaybackDiagnosticsLog.log("WATCHDOG", "Buffering stall track=${track.id} pos=${resumePos}ms", client = extractor.lastWorkingClient)
+
+        if (details != null) {
+            if (currentOpt != null && !activeForceProgressive && !currentOpt.dashManifestXml.isNullOrBlank() &&
+                dashRetriedProgressiveUrls.add(currentOpt.url)
+            ) {
+                PlaybackDiagnosticsLog.log("WATCHDOG", "Retrying same URL as Progressive")
+                prepareStream(track, details, currentOpt, resumePos, autoPlay = true, forceProgressive = true)
+                return
+            }
+            currentOpt?.let { failedUrls.add(it.url) }
+            val alt = details.audioStreams.firstOrNull { it.url !in failedUrls }
+            if (alt != null) {
+                failedUrls.add(alt.url)
+                PlaybackDiagnosticsLog.log("WATCHDOG", "Switching to alternate stream ${alt.bitrateKbps}kbps")
+                prepareStream(track, details, alt, resumePos, autoPlay = true)
+                return
+            }
+            if (!details.hlsUrl.isNullOrBlank() && details.hlsUrl !in failedUrls) {
+                failedUrls.add(details.hlsUrl)
+                PlaybackDiagnosticsLog.log("WATCHDOG", "Switching to HLS fallback")
+                prepareStream(track, details, null, resumePos, autoPlay = true)
+                return
+            }
+        }
+
+        runCatching { exoPlayer.stop() }
+        _uiState.update {
+            it.copy(
+                isLoading = false,
+                isBuffering = false,
+                errorMessage = "Stream connection timed out. Tap Retry." +
+                    (NetDiag.lastFailure?.let { d -> "\n$d" } ?: "")
             )
-            exoPlayer.setMediaSource(source, startPositionMs)
-            exoPlayer.prepare()
-            exoPlayer.playWhenReady = autoPlay
-        } else if (!resolved.hlsUrl.isNullOrBlank()) {
-            val mediaItem = buildMediaItem(track, Uri.parse(resolved.hlsUrl))
-            val source = YouTubePlaybackHttp.createHlsMediaSource(mediaItem, buildHlsDataSourceFactory())
-            exoPlayer.setMediaSource(source, startPositionMs)
-            exoPlayer.prepare()
-            exoPlayer.playWhenReady = autoPlay
-        } else {
-            _uiState.update { it.copy(isLoading = false, isBuffering = false, errorMessage = "No playable audio stream.") }
         }
     }
 
     private fun handlePlaybackError(error: PlaybackException) {
         val track = _uiState.value.currentTrack ?: return
-        if (_uiState.value.isLoading) return
+        val playerMediaId = exoPlayer.currentMediaItem?.mediaId
+        // Ignore stale errors emitted by an old MediaSource after switching tracks (RedTube parity)
+        if (_uiState.value.isLoading || (playerMediaId != null && playerMediaId != track.id)) {
+            return
+        }
 
         val resumePos = exoPlayer.currentPosition.coerceAtLeast(0L)
         val httpCode = generateSequence(error.cause) { it.cause }
             .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
             .firstOrNull()?.responseCode
 
-        // 1. Try another extracted audio stream before full re-resolution
+        PlaybackDiagnosticsLog.log(
+            "EXO_ERR",
+            "code=${error.errorCodeName} msg=${error.message?.take(100).orEmpty()}",
+            client = extractor.lastWorkingClient,
+            httpCode = httpCode
+        )
+
         val details = activeStreams
-        activeStreamOption?.let { failedUrls.add(it.url) }
+        val currentOpt = activeStreamOption
+
+        // 0. If DASH failed, retry the exact same URL as Progressive before discarding it
+        if (details != null && currentOpt != null && !activeForceProgressive &&
+            !currentOpt.dashManifestXml.isNullOrBlank() &&
+            dashRetriedProgressiveUrls.add(currentOpt.url)
+        ) {
+            PlaybackDiagnosticsLog.log("EXO_RETRY", "DASH failed, retrying same URL as Progressive")
+            prepareStream(track, details, currentOpt, resumePos, autoPlay = true, forceProgressive = true)
+            return
+        }
+
+        // 1. Try another extracted audio stream before full re-resolution
+        currentOpt?.let { failedUrls.add(it.url) }
         if (details != null) {
             val alt = details.audioStreams.firstOrNull { it.url !in failedUrls }
             if (alt != null) {
@@ -723,7 +973,8 @@ class PlayerController(
                 isLoading = false,
                 isBuffering = false,
                 errorMessage = (error.localizedMessage ?: "Playback failed") +
-                    (httpCode?.let { c -> " (HTTP $c)" } ?: "")
+                    (httpCode?.let { c -> " (HTTP $c)" } ?: "") +
+                    (NetDiag.lastFailure?.let { d -> "\n$d" } ?: "")
             )
         }
     }
@@ -755,6 +1006,10 @@ class PlayerController(
                     _uiState.update { it.copy(queue = queueManager.snapshot()) }
                     if (next != null) loadAndPlayTrack(next, 0L, autoPlay = true)
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                PlaybackDiagnosticsLog.logError("AUTOPLAY_ERR", t)
             } finally {
                 autoplayInFlight = false
             }
@@ -767,16 +1022,22 @@ class PlayerController(
         val nextTrack = queueManager.peekNext() ?: return
         if (nextTrack.id == _uiState.value.currentTrack?.id) return
         preloadJob = scope.launch(Dispatchers.IO) {
-            delay(2_000L)
-            if (playGen.get() != myGen) return@launch
-            val saved = repository.getTrackMatch(nextTrack.id)
-            val vid = saved?.videoId?.takeIf { TrackMatcher.isValidYouTubeVideoId(it) }
-                ?: TrackMatcher.pickBestCandidate(nextTrack, extractor.searchCandidates(nextTrack))?.also {
-                    repository.saveTrackMatch(nextTrack.id, it, isManual = false)
-                }?.videoId
-                ?: return@launch
-            if (playGen.get() != myGen) return@launch
-            extractor.resolveAudioStreams(vid, forceRefresh = false)
+            try {
+                delay(2_000L)
+                if (playGen.get() != myGen) return@launch
+                val saved = repository.getTrackMatch(nextTrack.id)
+                val vid = saved?.videoId?.takeIf { TrackMatcher.isValidYouTubeVideoId(it) }
+                    ?: TrackMatcher.pickBestCandidate(nextTrack, extractor.searchCandidates(nextTrack))?.also {
+                        repository.saveTrackMatch(nextTrack.id, it, isManual = false)
+                    }?.videoId
+                    ?: return@launch
+                if (playGen.get() != myGen) return@launch
+                extractor.resolveAudioStreams(vid, forceRefresh = false)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                PlaybackDiagnosticsLog.logError("PRELOAD_ERR", t)
+            }
         }
     }
 

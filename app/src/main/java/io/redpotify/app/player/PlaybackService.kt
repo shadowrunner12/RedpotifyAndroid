@@ -19,10 +19,14 @@ import com.google.common.util.concurrent.ListenableFuture
 import io.redpotify.app.MainActivity
 import io.redpotify.app.R
 import io.redpotify.app.RedpotifyApp
+import io.redpotify.app.core.diagnostics.PlaybackDiagnosticsLog
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.guava.future
+import kotlinx.coroutines.launch
 
 /**
  * Media3 MediaLibraryService providing:
@@ -35,7 +39,10 @@ import kotlinx.coroutines.guava.future
 class PlaybackService : MediaLibraryService() {
 
     private var mediaLibrarySession: MediaLibrarySession? = null
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val serviceExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        PlaybackDiagnosticsLog.logError("SVC_SCOPE_ERR", throwable)
+    }
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + serviceExceptionHandler)
 
     companion object {
         private const val ROOT_ID = "redpotify_root"
@@ -47,26 +54,42 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onCreate() {
         super.onCreate()
-        val app = application as RedpotifyApp
-        val controller = app.container.playerController
+        PlaybackDiagnosticsLog.log("SVC", "onCreate start")
+        val app = runCatching { application as? RedpotifyApp }.getOrNull()
+        if (app == null) {
+            PlaybackDiagnosticsLog.log("SVC_ERR", "Application is not RedpotifyApp")
+            return
+        }
+        val controller = runCatching { app.container.playerController }.getOrElse { t ->
+            PlaybackDiagnosticsLog.logError("SVC_ERR", t)
+            return
+        }
         val repo = app.container.repository
 
-        val notificationProvider = DefaultMediaNotificationProvider.Builder(this)
-            .setChannelId(CHANNEL_ID)
-            .setChannelName(R.string.playback_channel_name)
-            .build()
-            .apply { setSmallIcon(R.drawable.ic_notification_redpotify) }
-        setMediaNotificationProvider(notificationProvider)
-
-        val launchIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
+        runCatching {
+            val notificationProvider = DefaultMediaNotificationProvider.Builder(this)
+                .setChannelId(CHANNEL_ID)
+                .setChannelName(R.string.playback_channel_name)
+                .build()
+                .apply { setSmallIcon(R.drawable.ic_notification_redpotify) }
+            setMediaNotificationProvider(notificationProvider)
+        }.onFailure {
+            PlaybackDiagnosticsLog.logError("SVC_NOTIF_ERR", it)
         }
-        val sessionActivity = PendingIntent.getActivity(
-            this,
-            0,
-            launchIntent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
+
+        val sessionActivity = runCatching {
+            val launchIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }
+            PendingIntent.getActivity(
+                this,
+                0,
+                launchIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+        }.onFailure {
+            PlaybackDiagnosticsLog.logError("SVC_PI_ERR", it)
+        }.getOrNull()
 
         // Wrap ExoPlayer so Notification / Lock Screen / Bluetooth Next & Previous buttons
         // route directly to Redpotify's QueueManager (since ExoPlayer loads 1 resolved stream at a time).
@@ -94,19 +117,23 @@ class PlaybackService : MediaLibraryService() {
             override fun hasPreviousMediaItem(): Boolean = true
 
             override fun seekToNext() {
-                controller.skipNext()
+                runCatching { controller.skipNext() }
+                    .onFailure { PlaybackDiagnosticsLog.logError("SVC_CMD_ERR", it) }
             }
 
             override fun seekToNextMediaItem() {
-                controller.skipNext()
+                runCatching { controller.skipNext() }
+                    .onFailure { PlaybackDiagnosticsLog.logError("SVC_CMD_ERR", it) }
             }
 
             override fun seekToPrevious() {
-                controller.skipPrevious()
+                runCatching { controller.skipPrevious() }
+                    .onFailure { PlaybackDiagnosticsLog.logError("SVC_CMD_ERR", it) }
             }
 
             override fun seekToPreviousMediaItem() {
-                controller.skipPrevious()
+                runCatching { controller.skipPrevious() }
+                    .onFailure { PlaybackDiagnosticsLog.logError("SVC_CMD_ERR", it) }
             }
         }
 
@@ -137,44 +164,51 @@ class PlaybackService : MediaLibraryService() {
                 pageSize: Int,
                 params: LibraryParams?
             ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = serviceScope.future {
-                val items: List<MediaItem> = when (parentId) {
-                    ROOT_ID -> listOf(
-                        browsableNode(NODE_RECENT, "Recently Played"),
-                        browsableNode(NODE_LIKED, "Liked Songs"),
-                        browsableNode(NODE_DOWNLOADS, "Downloads")
-                    )
-                    NODE_RECENT -> {
-                        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
-                        repo.db.playHistoryDao().getRecent(25).mapNotNull { row ->
-                            runCatching {
-                                json.decodeFromString<io.redpotify.app.domain.model.SpotifyTrack>(row.payloadJson)
-                            }.getOrNull()
-                        }.map { trackToMediaItem(it) }
-                    }
-                    NODE_LIKED -> {
-                        repo.fetchLikedSongs(0, 30).getOrDefault(emptyList()).map { trackToMediaItem(it) }
-                    }
-                    NODE_DOWNLOADS -> {
-                        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
-                        repo.db.downloadDao().listCompleted().map { dl ->
-                            val artists = runCatching { json.decodeFromString<List<String>>(dl.artistsJson) }
-                                .getOrDefault(emptyList())
-                            MediaItem.Builder()
-                                .setMediaId("track:${dl.spotifyId}")
-                                .setMediaMetadata(
-                                    MediaMetadata.Builder()
-                                        .setTitle(dl.title)
-                                        .setArtist(artists.joinToString(", "))
-                                        .setAlbumTitle(dl.albumName)
-                                        .apply { dl.coverUrl?.let { setArtworkUri(Uri.parse(it)) } }
-                                        .setIsBrowsable(false)
-                                        .setIsPlayable(true)
-                                        .build()
-                                )
-                                .build()
+                val items: List<MediaItem> = try {
+                    when (parentId) {
+                        ROOT_ID -> listOf(
+                            browsableNode(NODE_RECENT, "Recently Played"),
+                            browsableNode(NODE_LIKED, "Liked Songs"),
+                            browsableNode(NODE_DOWNLOADS, "Downloads")
+                        )
+                        NODE_RECENT -> {
+                            val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+                            repo.db.playHistoryDao().getRecent(25).mapNotNull { row ->
+                                runCatching {
+                                    json.decodeFromString<io.redpotify.app.domain.model.SpotifyTrack>(row.payloadJson)
+                                }.getOrNull()
+                            }.map { trackToMediaItem(it) }
                         }
+                        NODE_LIKED -> {
+                            repo.fetchLikedSongs(0, 30).getOrDefault(emptyList()).map { trackToMediaItem(it) }
+                        }
+                        NODE_DOWNLOADS -> {
+                            val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+                            repo.db.downloadDao().listCompleted().map { dl ->
+                                val artists = runCatching { json.decodeFromString<List<String>>(dl.artistsJson) }
+                                    .getOrDefault(emptyList())
+                                MediaItem.Builder()
+                                    .setMediaId("track:${dl.spotifyId}")
+                                    .setMediaMetadata(
+                                        MediaMetadata.Builder()
+                                            .setTitle(dl.title)
+                                            .setArtist(artists.joinToString(", "))
+                                            .setAlbumTitle(dl.albumName)
+                                            .apply { dl.coverUrl?.let { setArtworkUri(Uri.parse(it)) } }
+                                            .setIsBrowsable(false)
+                                            .setIsPlayable(true)
+                                            .build()
+                                    )
+                                    .build()
+                            }
+                        }
+                        else -> emptyList()
                     }
-                    else -> emptyList()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    PlaybackDiagnosticsLog.logError("SVC_BROWSE_ERR", t)
+                    emptyList()
                 }
                 LibraryResult.ofItemList(ImmutableList.copyOf(items), params)
             }
@@ -186,24 +220,30 @@ class PlaybackService : MediaLibraryService() {
             ): ListenableFuture<MutableList<MediaItem>> {
                 val firstId = mediaItems.firstOrNull()?.mediaId?.removePrefix("track:")
                 if (!firstId.isNullOrBlank()) {
-                    serviceScope.future {
-                        val cached = repo.db.trackDao().getById(firstId)
-                        if (cached != null) {
-                            val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
-                            val track = io.redpotify.app.domain.model.SpotifyTrack(
-                                id = cached.spotifyId,
-                                name = cached.name,
-                                artists = runCatching { json.decodeFromString<List<String>>(cached.artistsJson) }.getOrDefault(emptyList()),
-                                albumName = cached.albumName,
-                                albumId = cached.albumId,
-                                durationMs = cached.durationMs,
-                                coverUrl = cached.coverUrl,
-                                isrc = cached.isrc,
-                                isLiked = cached.isLiked
-                            )
-                            kotlinx.coroutines.withContext(Dispatchers.Main) {
-                                controller.playSingle(track)
+                    serviceScope.launch {
+                        try {
+                            val cached = repo.db.trackDao().getById(firstId)
+                            if (cached != null) {
+                                val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+                                val track = io.redpotify.app.domain.model.SpotifyTrack(
+                                    id = cached.spotifyId,
+                                    name = cached.name,
+                                    artists = runCatching { json.decodeFromString<List<String>>(cached.artistsJson) }.getOrDefault(emptyList()),
+                                    albumName = cached.albumName,
+                                    albumId = cached.albumId,
+                                    durationMs = cached.durationMs,
+                                    coverUrl = cached.coverUrl,
+                                    isrc = cached.isrc,
+                                    isLiked = cached.isLiked
+                                )
+                                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                                    controller.playSingle(track)
+                                }
                             }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            PlaybackDiagnosticsLog.logError("SVC_ADD_ERR", t)
                         }
                     }
                 }
@@ -211,27 +251,38 @@ class PlaybackService : MediaLibraryService() {
             }
         }
 
-        val session = MediaLibrarySession.Builder(this, queueAwarePlayer, callback)
-            .setSessionActivity(sessionActivity)
-            .build()
-        mediaLibrarySession = session
-        // Explicitly register session with MediaSessionService so MediaNotificationManager
-        // posts the foreground media notification immediately even before external controllers bind.
-        addSession(session)
+        runCatching {
+            val builder = MediaLibrarySession.Builder(this, queueAwarePlayer, callback)
+            if (sessionActivity != null) {
+                builder.setSessionActivity(sessionActivity)
+            }
+            val session = builder.build()
+            mediaLibrarySession = session
+            addSession(session)
+            PlaybackDiagnosticsLog.log("SVC", "MediaLibrarySession ready")
+        }.onFailure {
+            PlaybackDiagnosticsLog.logError("SVC_SESSION_ERR", it)
+        }
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? =
         mediaLibrarySession
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        val player = mediaLibrarySession?.player
-        if (player == null || !player.playWhenReady || player.mediaItemCount == 0) {
-            stopSelf()
+        runCatching {
+            val player = mediaLibrarySession?.player
+            if (player == null || !player.playWhenReady || player.mediaItemCount == 0) {
+                stopSelf()
+            }
+        }.onFailure {
+            PlaybackDiagnosticsLog.logError("SVC_TASK_ERR", it)
         }
     }
 
     override fun onDestroy() {
-        mediaLibrarySession?.release()
+        PlaybackDiagnosticsLog.log("SVC", "onDestroy")
+        runCatching { mediaLibrarySession?.release() }
+            .onFailure { PlaybackDiagnosticsLog.logError("SVC_DESTROY_ERR", it) }
         mediaLibrarySession = null
         super.onDestroy()
     }
