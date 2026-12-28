@@ -85,6 +85,17 @@ fun YouTubeLoginScreen(
     var webLoading by remember { mutableStateOf(true) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var capturedOnce by remember { mutableStateOf(false) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    val hadSavedSession = remember { container.youtubeSessionStore.isSignedIn }
+    val initialWebCookies = remember {
+        runCatching {
+            val cm = CookieManager.getInstance()
+            buildMergedCookies(
+                cm.getCookie("https://www.youtube.com").orEmpty(),
+                cm.getCookie("https://m.youtube.com").orEmpty()
+            )
+        }.getOrDefault("")
+    }
 
     // Apply manual proxy to WebView if configured
     LaunchedEffect(Unit) {
@@ -131,6 +142,7 @@ fun YouTubeLoginScreen(
                 )
             )
             container.audioExtractor.clearStreamCache()
+            container.audioExtractor.resetClientMemory()
             busy = false
             onSignedIn()
         }
@@ -153,28 +165,25 @@ fun YouTubeLoginScreen(
         }
     }
 
-    fun tryCaptureFromWebView(): Boolean {
+    fun tryCaptureFromWebView(force: Boolean = false): Boolean {
         val cm = CookieManager.getInstance()
         cm.flush()
         val mCookies = cm.getCookie("https://m.youtube.com").orEmpty()
         val wwwCookies = cm.getCookie("https://www.youtube.com").orEmpty()
-        val combined = buildMergedCookies(wwwCookies, mCookies)
+        val musicCookies = cm.getCookie("https://music.youtube.com").orEmpty()
+        val combined = buildMergedCookies(buildMergedCookies(wwwCookies, mCookies), musicCookies)
         val sapisid = YouTubeAuthHelper.extractSapisid(combined)
         val hasSid = combined.contains("SID=") || combined.contains("LOGIN_INFO=") || combined.contains("__Secure-3PSID=")
         if (!sapisid.isNullOrBlank() && hasSid) {
+            // Avoid immediately re-capturing the exact same rejected cookies when user opens Sign-In to re-login
+            if (!force && hadSavedSession && combined == initialWebCookies) {
+                return false
+            }
             capturedOnce = true
             persistYouTubeCookies(combined, sapisid)
             return true
         }
         return false
-    }
-
-    LaunchedEffect(useManualCookies, capturedOnce) {
-        if (useManualCookies || capturedOnce) return@LaunchedEffect
-        while (!capturedOnce && !useManualCookies) {
-            delay(1200L)
-            if (tryCaptureFromWebView()) break
-        }
     }
 
     Scaffold(
@@ -184,6 +193,24 @@ fun YouTubeLoginScreen(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    if (!useManualCookies) {
+                        androidx.compose.material3.TextButton(
+                            enabled = !busy,
+                            onClick = {
+                                val cm = CookieManager.getInstance()
+                                cm.removeAllCookies {
+                                    cm.flush()
+                                    capturedOnce = false
+                                    errorMsg = null
+                                    webViewRef?.loadUrl(YOUTUBE_SIGNIN_URL)
+                                }
+                            }
+                        ) {
+                            Text("Clear")
+                        }
                     }
                 }
             )
@@ -310,6 +337,7 @@ fun YouTubeLoginScreen(
             } else {
                 Box(modifier = Modifier.fillMaxSize()) {
                     YouTubeHardenedWebView(
+                        onWebViewCreated = { webViewRef = it },
                         onPageLoadingChanged = { webLoading = it },
                         onCheckCookies = {
                             if (!capturedOnce) tryCaptureFromWebView()
@@ -340,6 +368,7 @@ private fun buildMergedCookies(primary: String, secondary: String): String {
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun YouTubeHardenedWebView(
+    onWebViewCreated: (WebView) -> Unit,
     onPageLoadingChanged: (Boolean) -> Unit,
     onCheckCookies: () -> Unit
 ) {
@@ -347,6 +376,7 @@ private fun YouTubeHardenedWebView(
         modifier = Modifier.fillMaxSize(),
         factory = { context ->
             WebView(context).apply {
+                onWebViewCreated(this)
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
                 settings.databaseEnabled = true

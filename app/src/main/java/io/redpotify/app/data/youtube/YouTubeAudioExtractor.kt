@@ -97,8 +97,8 @@ class YouTubeAudioExtractor(
         private const val PLAYER_URL = "$ORIGIN/youtubei/v1/player?prettyPrint=false"
         private const val GAPIS_PLAYER_URL = "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false"
         private const val ACCOUNT_MENU_URL = "$ORIGIN/youtubei/v1/account/account_menu?prettyPrint=false"
-        private const val WEB_CLIENT_VERSION = "2.20260708.00.00"
-        private const val VISIONOS_CLIENT_VERSION = "0.1"
+        private const val WEB_CLIENT_VERSION = "2.20260805.01.00"
+        private const val VISIONOS_CLIENT_VERSION = "1.04"
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     }
 
@@ -125,6 +125,14 @@ class YouTubeAudioExtractor(
         lastWorkingClient = label
         runCatching {
             prefs?.edit()?.putString(KEY_LAST_WORKING_CLIENT, label)?.apply()
+        }
+    }
+
+    fun resetClientMemory() {
+        lastWorkingClient = null
+        visionOsCooldownUntilMs = 0L
+        runCatching {
+            prefs?.edit()?.remove(KEY_LAST_WORKING_CLIENT)?.apply()
         }
     }
 
@@ -289,18 +297,29 @@ class YouTubeAudioExtractor(
         val innerTubeBudgetMs = (safeTotalMs * 70L / 100L).coerceAtLeast(1_500L)
         val fallbackBudgetMs = (safeTotalMs - innerTubeBudgetMs).coerceAtLeast(1_500L)
         val ytSession = ytSessionProvider()
-        var sawLoginRequired = false
+        val hasCookies = ytSession != null && ytSession.cookieHeader.isNotBlank()
+        var sawAnonLoginRequired = false
+        var sawCookieAuthRejected = false
+        val attemptSummary = Collections.synchronizedList(mutableListOf<String>())
         var innerTubeLastError: String? = null
 
         PlaybackDiagnosticsLog.log(
             "EXTRACT_START",
-            "videoId=$videoId budget=${safeTotalMs}ms (it=${innerTubeBudgetMs}ms np=${fallbackBudgetMs}ms) lastClient=${lastWorkingClient ?: "none"} cookies=${ytSession != null}"
+            "videoId=$videoId budget=${safeTotalMs}ms (it=${innerTubeBudgetMs}ms np=${fallbackBudgetMs}ms) lastClient=${lastWorkingClient ?: "none"} cookies=$hasCookies"
         )
 
         // 1. Fast RedTube-style multi-client InnerTube /player extraction (bounded budget)
         val innerTubeRes = withTimeoutOrNull(innerTubeBudgetMs) {
-            resolveViaInnerTube(videoId, ytSession, deadlineMs = startMs + innerTubeBudgetMs)
+            resolveViaInnerTube(
+                videoId = videoId,
+                ytSession = ytSession,
+                deadlineMs = startMs + innerTubeBudgetMs,
+                attemptSummary = attemptSummary,
+                onAnonLoginRequired = { sawAnonLoginRequired = true },
+                onCookieAuthRejected = { sawCookieAuthRejected = true }
+            )
         } ?: run {
+            attemptSummary.add("innerTube: timeout")
             PlaybackDiagnosticsLog.log(
                 "IT_TIMEOUT",
                 "InnerTube budget exhausted for $videoId",
@@ -320,9 +339,6 @@ class YouTubeAudioExtractor(
             return@withContext Result.success(resolved)
         }.onFailure { err ->
             innerTubeLastError = err.message
-            if (YouTubeAuthHelper.isSignInRequiredError(err.message)) {
-                sawLoginRequired = true
-            }
         }
 
         // 2. Fallback: NewPipeExtractor (guaranteed budget, no extra per-stream DASH manifest network calls)
@@ -336,6 +352,7 @@ class YouTubeAudioExtractor(
             }
         } ?: run {
             cancelInFlight()
+            attemptSummary.add("newpipe: timeout")
             PlaybackDiagnosticsLog.log(
                 "NP_TIMEOUT",
                 "NewPipe fallback timed out for $videoId",
@@ -358,22 +375,28 @@ class YouTubeAudioExtractor(
         }
 
         val npErr = npRes.exceptionOrNull()?.message
+        if (!npErr.isNullOrBlank()) {
+            attemptSummary.add("newpipe: ${npErr.take(40)}")
+        }
         PlaybackDiagnosticsLog.log(
             "EXTRACT_FAIL",
             "videoId=$videoId err=${npErr ?: innerTubeLastError ?: "unknown"}",
             durationMs = System.currentTimeMillis() - startMs
         )
         if (YouTubeAuthHelper.isSignInRequiredError(npErr)) {
-            sawLoginRequired = true
+            if (hasCookies) sawCookieAuthRejected = true else sawAnonLoginRequired = true
         }
 
+        val details = attemptSummary.joinToString(" | ")
         val friendlyMsg = when {
-            sawLoginRequired && ytSession == null ->
+            !hasCookies && sawAnonLoginRequired ->
                 "Sign in required by YouTube (bot check on your IP/VPN). Sign in to YouTube or paste YouTube cookies to play."
-            sawLoginRequired ->
-                "YouTube rejected the saved cookies (Sign in required). Please refresh your YouTube sign-in or cookies."
+            hasCookies && sawCookieAuthRejected ->
+                "YouTube rejected the saved cookies (Sign in required). Please refresh your YouTube sign-in or cookies." +
+                    (if (details.isNotBlank()) "\n$details" else "")
             else ->
-                npErr ?: innerTubeLastError ?: "Could not extract playable audio stream"
+                (npErr ?: innerTubeLastError ?: "Could not extract playable audio stream") +
+                    (if (details.isNotBlank()) "\n$details" else "")
         }
         Result.failure(IllegalStateException(friendlyMsg))
     }
@@ -486,13 +509,16 @@ class YouTubeAudioExtractor(
     private suspend fun resolveViaInnerTube(
         videoId: String,
         ytSession: YouTubeSession?,
-        deadlineMs: Long
+        deadlineMs: Long,
+        attemptSummary: MutableList<String>,
+        onAnonLoginRequired: () -> Unit,
+        onCookieAuthRejected: () -> Unit
     ): Result<ResolvedAudioStreams> {
         val noRetryBase = NetworkFactory.stripRetryInterceptor(audioClientProvider())
         val fastApiClient = noRetryBase.newBuilder()
             .connectTimeout(3000, TimeUnit.MILLISECONDS)
-            .readTimeout(4000, TimeUnit.MILLISECONDS)
-            .callTimeout(4500, TimeUnit.MILLISECONDS)
+            .readTimeout(4500, TimeUnit.MILLISECONDS)
+            .callTimeout(5000, TimeUnit.MILLISECONDS)
             .build()
 
         val visionOsUa = runCatching { YoutubeParsingHelper.getVisionOsUserAgent(null) }
@@ -510,6 +536,31 @@ class YouTubeAudioExtractor(
         val hasCookies = ytSession != null && ytSession.cookieHeader.isNotBlank()
 
         val baseProfiles = buildList {
+            // When signed in, try cookie-authenticated clients FIRST so VPN bot-checks
+            // on anonymous clients never starve them or falsely blame saved cookies.
+            if (hasCookies) {
+                add(
+                    PlayerClientProfile(
+                        label = "tv_auth",
+                        clientName = "TVHTML5",
+                        clientVersion = "5.20260707",
+                        clientId = "7",
+                        userAgent = cobaltUa,
+                        supportsCookies = true
+                    )
+                )
+                add(
+                    PlayerClientProfile(
+                        label = "web_safari_auth",
+                        clientName = "WEB",
+                        clientVersion = WEB_CLIENT_VERSION,
+                        clientId = "1",
+                        userAgent = safariUa,
+                        extraClientJson = ""","userAgent":"$safariUa"""",
+                        supportsCookies = true
+                    )
+                )
+            }
             if (now >= visionOsCooldownUntilMs) {
                 add(
                     PlayerClientProfile(
@@ -563,32 +614,11 @@ class YouTubeAudioExtractor(
             if (hasCookies) {
                 add(
                     PlayerClientProfile(
-                        label = "tv_auth",
-                        clientName = "TVHTML5",
-                        clientVersion = "5.20260707",
-                        clientId = "7",
-                        userAgent = cobaltUa,
-                        supportsCookies = true
-                    )
-                )
-                add(
-                    PlayerClientProfile(
                         label = "web_auth",
                         clientName = "WEB",
                         clientVersion = WEB_CLIENT_VERSION,
                         clientId = "1",
                         userAgent = OkHttpDownloader.USER_AGENT,
-                        supportsCookies = true
-                    )
-                )
-                add(
-                    PlayerClientProfile(
-                        label = "web_safari_auth",
-                        clientName = "WEB",
-                        clientVersion = WEB_CLIENT_VERSION,
-                        clientId = "1",
-                        userAgent = safariUa,
-                        extraClientJson = ""","userAgent":"$safariUa"""",
                         supportsCookies = true
                     )
                 )
@@ -696,6 +726,7 @@ class YouTubeAudioExtractor(
                     httpCode = resp.code
                     if (!resp.isSuccessful) {
                         lastError = "InnerTube ${profile.label} HTTP ${resp.code}"
+                        attemptSummary.add("${profile.label}: HTTP ${resp.code}")
                         PlaybackDiagnosticsLog.log(
                             "IT_PLAYER",
                             "HTTP error",
@@ -711,6 +742,7 @@ class YouTubeAudioExtractor(
                 throw ce
             } catch (t: Throwable) {
                 lastError = "InnerTube ${profile.label}: ${t.message}"
+                attemptSummary.add("${profile.label}: ${t.javaClass.simpleName}")
                 PlaybackDiagnosticsLog.log(
                     "IT_PLAYER_ERR",
                     "${t.javaClass.simpleName}: ${t.message.orEmpty()}",
@@ -727,10 +759,20 @@ class YouTubeAudioExtractor(
             val status = playability?.get("status")?.jsonPrimitive?.contentOrNull.orEmpty()
             val reason = playability?.get("reason")?.jsonPrimitive?.contentOrNull.orEmpty()
             if (status != "OK") {
+                val isLoginError = status.equals("LOGIN_REQUIRED", ignoreCase = true) ||
+                    YouTubeAuthHelper.isSignInRequiredError(reason)
+                if (isLoginError) {
+                    if (profile.supportsCookies) {
+                        onCookieAuthRejected()
+                    } else {
+                        onAnonLoginRequired()
+                    }
+                }
                 if (profile.label == "visionos" && status.equals("LOGIN_REQUIRED", ignoreCase = true)) {
                     visionOsCooldownUntilMs = System.currentTimeMillis() + 10L * 60L * 1000L
                 }
                 lastError = "InnerTube ${profile.label}: $status ${reason.take(120)}".trim()
+                attemptSummary.add("${profile.label}: $status")
                 PlaybackDiagnosticsLog.log(
                     "IT_PLAYABILITY",
                     "$status ${reason.take(80)}",
@@ -781,6 +823,7 @@ class YouTubeAudioExtractor(
                     return Result.success(parsed)
                 }
                 lastError = "InnerTube ${profile.label} audio probe HTTP $probeCode"
+                attemptSummary.add("${profile.label}: probe $probeCode")
             }
             if (!parsed.hlsUrl.isNullOrBlank()) {
                 val hlsStartMs = System.currentTimeMillis()
@@ -810,6 +853,7 @@ class YouTubeAudioExtractor(
                     return Result.success(parsed.copy(audioStreams = emptyList()))
                 }
                 lastError = "InnerTube ${profile.label} HLS segment rejected"
+                attemptSummary.add("${profile.label}: hls fail")
             }
         }
 

@@ -212,8 +212,8 @@ object YouTubeAuthHelper {
         if (!p1.isNullOrBlank()) {
             parts += "SAPISID1PHASH ${buildSapisidHash(p1, origin, timestampSec)}"
         }
-        val p3 = extractCookieValue(cookieHeader, "__Secure-3PAPISID")
-        if (!p3.isNullOrBlank()) {
+        val p3 = extractCookieValue(cookieHeader, "__Secure-3PAPISID") ?: sapisid
+        if (p3.isNotBlank()) {
             parts += "SAPISID3PHASH ${buildSapisidHash(p3, origin, timestampSec)}"
         }
         return parts.joinToString(" ")

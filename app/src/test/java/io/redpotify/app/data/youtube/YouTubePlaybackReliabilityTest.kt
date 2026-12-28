@@ -346,4 +346,96 @@ class YouTubePlaybackReliabilityTest {
         val delay = YouTubePlaybackHttp.resolveRetryDelayMs(java.io.IOException("transient")) { 1234L }
         assertEquals(1234L, delay)
     }
+
+    @Test
+    fun `signed in resolve tries cookie clients first and does not blame cookies for anonymous LOGIN_REQUIRED`() = runBlocking {
+        val seenClientIds = Collections.synchronizedList(mutableListOf<String>())
+        val session = io.redpotify.app.core.security.YouTubeSession(
+            cookieHeader = "SID=sid_val; SAPISID=sap_val; __Secure-3PSID=s3_val",
+            sapisid = "sap_val"
+        )
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = request.path.orEmpty()
+                if (p.startsWith("/youtubei/v1/visitor_id")) {
+                    return MockResponse().setResponseCode(200).setBody("""{"responseContext":{"visitorData":"v"}}""")
+                }
+                if (p.startsWith("/youtubei/v1/player")) {
+                    val clientId = request.getHeader("X-Youtube-Client-Name").orEmpty()
+                    seenClientIds.add(clientId)
+                    return if (clientId in setOf("7", "1")) {
+                        // Cookie-authenticated clients fail with HTTP 403 (NOT LOGIN_REQUIRED)
+                        MockResponse().setResponseCode(403)
+                    } else {
+                        // Anonymous clients return LOGIN_REQUIRED
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you're not a bot"}}"""
+                        )
+                    }
+                }
+                return MockResponse().setResponseCode(404)
+            }
+        }
+
+        val extractor = YouTubeAudioExtractor(
+            audioClientProvider = { OkHttpClient.Builder().build() },
+            ytSessionProvider = { session },
+            originOverride = server.url("/").toString().trimEnd('/'),
+            gapisPlayerUrlOverride = server.url("/youtubei/v1/player?prettyPrint=false").toString(),
+            newPipeFallbackOverride = { Result.failure(IllegalStateException("NewPipe audio probe HTTP 403")) },
+            initNewPipe = false
+        )
+
+        val res = extractor.resolveAudioStreams("dQw4w9WgXcQ", forceRefresh = true, totalBudgetMs = 8_000L)
+        assertTrue(res.isFailure)
+        val msg = res.exceptionOrNull()?.message.orEmpty()
+        assertEquals("tv_auth (clientId=7) must be tried first when signed in", "7", seenClientIds.first())
+        assertEquals("web_safari_auth (clientId=1) must be tried second when signed in", "1", seenClientIds[1])
+        assertFalse("Must NOT blame saved cookies for anonymous LOGIN_REQUIRED: $msg", msg.contains("rejected the saved cookies"))
+        assertTrue("Error should include attempt summary: $msg", msg.contains("tv_auth: HTTP 403"))
+    }
+
+    @Test
+    fun `signed in resolve reports cookie rejection only when cookie client returns LOGIN_REQUIRED`() = runBlocking {
+        val session = io.redpotify.app.core.security.YouTubeSession(
+            cookieHeader = "SID=sid_val; SAPISID=sap_val",
+            sapisid = "sap_val"
+        )
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return if (request.path.orEmpty().startsWith("/youtubei/v1/player")) {
+                    MockResponse().setResponseCode(200).setBody(
+                        """{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Please sign in"}}"""
+                    )
+                } else {
+                    MockResponse().setResponseCode(200).setBody("""{"responseContext":{"visitorData":"v"}}""")
+                }
+            }
+        }
+
+        val extractor = YouTubeAudioExtractor(
+            audioClientProvider = { OkHttpClient.Builder().build() },
+            ytSessionProvider = { session },
+            originOverride = server.url("/").toString().trimEnd('/'),
+            gapisPlayerUrlOverride = server.url("/youtubei/v1/player?prettyPrint=false").toString(),
+            newPipeFallbackOverride = { Result.failure(IllegalStateException("NewPipe audio probe HTTP 403")) },
+            initNewPipe = false
+        )
+
+        val res = extractor.resolveAudioStreams("dQw4w9WgXcQ", forceRefresh = true, totalBudgetMs = 6_000L)
+        assertTrue(res.isFailure)
+        val msg = res.exceptionOrNull()?.message.orEmpty()
+        assertTrue("Expected cookie rejection message, got: $msg", msg.contains("rejected the saved cookies"))
+    }
+
+    @Test
+    fun `buildFullAuthHeader includes SAPISID3PHASH fallback matching RedTube`() {
+        val auth = YouTubeAuthHelper.buildFullAuthHeader(
+            cookieHeader = "SID=sid_val; SAPISID=sap_only",
+            fallbackSapisid = "sap_only",
+            timestampSec = 1700000000L
+        )
+        assertTrue(auth.contains("SAPISIDHASH 1700000000_"))
+        assertTrue(auth.contains("SAPISID3PHASH 1700000000_"))
+    }
 }

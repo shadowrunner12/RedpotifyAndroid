@@ -2,6 +2,9 @@
 
 All notable changes to Redpotify for Android are documented here.
 
+## [1.1.5] - 2026-12-28
+- Fix false YouTube cookie rejection after re-login: try cookie-authenticated clients (tv_auth, web_safari_auth) first when signed in, only blame saved cookies when a cookie-authenticated client actually returns LOGIN_REQUIRED, include full per-client attempt summary in playback errors, sync WEB/VISIONOS versions & SAPISID3PHASH with RedTube, prevent WebView login from immediately re-capturing stale cookies, and add Clear button in YouTube WebView login.
+
 ## [1.1.4] - 2026-12-28
 - Fix HTTP 403 c=null timeout: preserve real client User-Agent on NewPipe fallback (prevent Firefox 140.0 override), parse path-based /c/ and /ip/ params on /videoplayback URLs, probe full HLS chain (master -> variant -> chunk) before accepting HLS or recording lastWorkingClient, probe NewPipe streams before playback, fail fast on HTTP 403/404/410/415/451 in ExoPlayer, and clear stale NetDiag.lastFailure on track load.
 
