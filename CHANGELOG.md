@@ -2,6 +2,9 @@
 
 All notable changes to Redpotify for Android are documented here.
 
+## [1.1.7] - 2026-12-28
+- Append streaming PO token as /pot/<token> path segment on HLS manifest URLs.
+
 ## [1.1.6] - 2026-12-28
 - Align YouTube extraction with latest yt-dlp and NewPipe BotGuard PO Token: add ytcfg extraction (visitorData, dataSyncId, delegatedSessionId, userSessionId, sessionIndex, STS, playerId, loggedIn), sign SAPISIDHASH with userSessionId (_u), support 8-digit TCL STS (001 suffix) for tv_downgraded, add hidden WebView BotGuard PoTokenProvider (bound to dataSyncId when signed in and registered with NewPipeExtractor v0.27.2), align anonymous clients to tv_samsung & visionos, forward identical cookies/UA/visitorData across player, HLS probe & ExoPlayer, check logged_in=0 before blaming cookies, and destroy/clear login WebView after cookie capture.
 

@@ -1069,7 +1069,11 @@ class YouTubeAudioExtractor(
         val durationSecs = details?.get("lengthSeconds")?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L
         val safeDur = durationSecs.coerceAtLeast(1L)
         val rawHlsUrl = streamingData["hlsManifestUrl"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-        val hlsUrl = rawHlsUrl
+        // HLS takes the token as a path segment; segments inherit it from the manifest
+        val hlsUrl = rawHlsUrl?.let { url ->
+            if (streamingPoToken.isNullOrBlank() || "/pot/" in url) url
+            else "${url.trimEnd('/')}/pot/$streamingPoToken"
+        }
 
         val adaptiveAudioObjs = (streamingData["adaptiveFormats"] as? JsonArray).orEmpty()
             .mapNotNull { it as? JsonObject }
