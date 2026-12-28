@@ -4,8 +4,10 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.net.Uri
 import androidx.annotation.OptIn
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.LibraryResult
@@ -24,6 +26,7 @@ import kotlinx.coroutines.guava.future
 
 /**
  * Media3 MediaLibraryService providing:
+ * - Persistent system media notification bar with artwork, seekbar, Play/Pause, Next, Previous
  * - Reliable background playback, lock-screen controls, Bluetooth & headset commands
  * - Monochrome Redpotify status bar notification icon
  * - Android Auto browsable music library (Recent, Liked Songs, Downloads)
@@ -39,6 +42,7 @@ class PlaybackService : MediaLibraryService() {
         private const val NODE_RECENT = "redpotify_recent"
         private const val NODE_LIKED = "redpotify_liked"
         private const val NODE_DOWNLOADS = "redpotify_downloads"
+        const val CHANNEL_ID = "redpotify_playback_channel"
     }
 
     override fun onCreate() {
@@ -48,6 +52,8 @@ class PlaybackService : MediaLibraryService() {
         val repo = app.container.repository
 
         val notificationProvider = DefaultMediaNotificationProvider.Builder(this)
+            .setChannelId(CHANNEL_ID)
+            .setChannelName(R.string.playback_channel_name)
             .build()
             .apply { setSmallIcon(R.drawable.ic_notification_redpotify) }
         setMediaNotificationProvider(notificationProvider)
@@ -61,6 +67,48 @@ class PlaybackService : MediaLibraryService() {
             launchIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+
+        // Wrap ExoPlayer so Notification / Lock Screen / Bluetooth Next & Previous buttons
+        // route directly to Redpotify's QueueManager (since ExoPlayer loads 1 resolved stream at a time).
+        val queueAwarePlayer = object : ForwardingPlayer(controller.exoPlayer) {
+            override fun getAvailableCommands(): Player.Commands {
+                return super.getAvailableCommands().buildUpon()
+                    .add(COMMAND_SEEK_TO_NEXT)
+                    .add(COMMAND_SEEK_TO_PREVIOUS)
+                    .add(COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+                    .add(COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+                    .build()
+            }
+
+            override fun isCommandAvailable(command: Int): Boolean {
+                return when (command) {
+                    COMMAND_SEEK_TO_NEXT,
+                    COMMAND_SEEK_TO_PREVIOUS,
+                    COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+                    COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> true
+                    else -> super.isCommandAvailable(command)
+                }
+            }
+
+            override fun hasNextMediaItem(): Boolean = true
+            override fun hasPreviousMediaItem(): Boolean = true
+
+            override fun seekToNext() {
+                controller.skipNext()
+            }
+
+            override fun seekToNextMediaItem() {
+                controller.skipNext()
+            }
+
+            override fun seekToPrevious() {
+                controller.skipPrevious()
+            }
+
+            override fun seekToPreviousMediaItem() {
+                controller.skipPrevious()
+            }
+        }
 
         val callback = object : MediaLibrarySession.Callback {
             override fun onGetLibraryRoot(
@@ -163,9 +211,13 @@ class PlaybackService : MediaLibraryService() {
             }
         }
 
-        mediaLibrarySession = MediaLibrarySession.Builder(this, controller.exoPlayer, callback)
+        val session = MediaLibrarySession.Builder(this, queueAwarePlayer, callback)
             .setSessionActivity(sessionActivity)
             .build()
+        mediaLibrarySession = session
+        // Explicitly register session with MediaSessionService so MediaNotificationManager
+        // posts the foreground media notification immediately even before external controllers bind.
+        addSession(session)
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? =

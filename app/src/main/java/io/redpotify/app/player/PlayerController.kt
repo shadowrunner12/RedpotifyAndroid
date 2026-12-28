@@ -305,10 +305,22 @@ class PlayerController(
         }
     }
 
+    private var mediaControllerFuture: com.google.common.util.concurrent.ListenableFuture<androidx.media3.session.MediaController>? = null
+
     private fun ensureForegroundServiceStarted() {
         runCatching {
             val intent = Intent(appContext, PlaybackService::class.java)
             appContext.startService(intent)
+        }
+        if (mediaControllerFuture == null) {
+            runCatching {
+                val token = androidx.media3.session.SessionToken(
+                    appContext,
+                    android.content.ComponentName(appContext, PlaybackService::class.java)
+                )
+                mediaControllerFuture = androidx.media3.session.MediaController.Builder(appContext, token)
+                    .buildAsync()
+            }
         }
     }
 
@@ -557,7 +569,9 @@ class PlayerController(
             var videoId = savedMatch?.videoId
             var sourceTitle = savedMatch?.title
             if (videoId == null) {
-                val candidates = extractor.searchCandidates(track)
+                val candidates = kotlinx.coroutines.withTimeoutOrNull(18_000L) {
+                    extractor.searchCandidates(track)
+                }.orEmpty()
                 val best = TrackMatcher.pickBestCandidate(track, candidates)
                 if (best == null) {
                     if (playGen.get() == myGen) {
@@ -589,8 +603,10 @@ class PlayerController(
                 }
             }
 
-            // 3. Extract playable audio streams via NewPipeExtractor
-            val streamResult = extractor.resolveAudioStreams(videoId, forceRefresh = forceRefreshStream)
+            // 3. Extract playable audio streams (bounded timeout so UI can never hang forever)
+            val streamResult = kotlinx.coroutines.withTimeoutOrNull(35_000L) {
+                extractor.resolveAudioStreams(videoId, forceRefresh = forceRefreshStream)
+            } ?: Result.failure(IllegalStateException("Timed out extracting audio stream from YouTube. Tap Retry."))
             if (playGen.get() != myGen) return@launch
 
             val resolved = streamResult.getOrElse { err ->
@@ -612,6 +628,8 @@ class PlayerController(
             val chosen = resolved.pickForQuality(effectiveQuality())
             _uiState.update {
                 it.copy(
+                    isLoading = false,
+                    isBuffering = true,
                     matchedVideoId = videoId,
                     matchedSourceLabel = "${chosen?.bitrateKbps ?: 128} kbps • ${sourceTitle ?: resolved.title}"
                 )
@@ -634,6 +652,7 @@ class PlayerController(
         startPositionMs: Long,
         autoPlay: Boolean
     ) {
+        ensureForegroundServiceStarted()
         if (option != null) {
             activeStreamOption = option
             val mediaItem = buildMediaItem(track, Uri.parse(option.url))

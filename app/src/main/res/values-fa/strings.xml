@@ -26,4 +26,5 @@
     <string name="copy_report">کپی گزارش</string>
     <string name="run_diagnostics">اجرای تست شبکه</string>
     <string name="widget_description">کنترل پخش ردپاتیفای از صفحه اصلی</string>
+    <string name="playback_channel_name">پخش موسیقی</string>
 </resources>

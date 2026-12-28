@@ -325,19 +325,7 @@ class YouTubeAudioExtractor(
         val hasCookies = ytSession != null && ytSession.cookieHeader.isNotBlank()
 
         val profiles = buildList {
-            // When signed in to YouTube, try authenticated TVHTML5 & WEB early so VPN bot-check IPs succeed immediately
-            if (hasCookies) {
-                add(
-                    PlayerClientProfile(
-                        label = "tv_auth",
-                        clientName = "TVHTML5",
-                        clientVersion = "5.20260707",
-                        clientId = "7",
-                        userAgent = cobaltUa,
-                        supportsCookies = true
-                    )
-                )
-            }
+            // Fast mobile/VR clients first (direct unthrottled audio URLs, no 3MB base.js download)
             if (now >= visionOsCooldownUntilMs) {
                 add(
                     PlayerClientProfile(
@@ -354,24 +342,24 @@ class YouTubeAudioExtractor(
             }
             add(
                 PlayerClientProfile(
-                    label = "ios",
-                    clientName = "IOS",
-                    clientVersion = "20.10.4",
-                    clientId = "5",
-                    userAgent = iosUa,
-                    extraClientJson = ""","deviceMake":"Apple","deviceModel":"iPhone16,2","osName":"iPhone","osVersion":"18.3.2.22D82"""",
-                    supportsCookies = false,
-                    useGapis = true
-                )
-            )
-            add(
-                PlayerClientProfile(
                     label = "android_vr",
                     clientName = "ANDROID_VR",
                     clientVersion = "1.60.19",
                     clientId = "28",
                     userAgent = androidVrUa,
                     extraClientJson = ""","deviceMake":"Oculus","deviceModel":"Quest 3","osName":"Android","osVersion":"12L","androidSdkVersion":32""",
+                    supportsCookies = false,
+                    useGapis = true
+                )
+            )
+            add(
+                PlayerClientProfile(
+                    label = "ios",
+                    clientName = "IOS",
+                    clientVersion = "20.10.4",
+                    clientId = "5",
+                    userAgent = iosUa,
+                    extraClientJson = ""","deviceMake":"Apple","deviceModel":"iPhone16,2","osName":"iPhone","osVersion":"18.3.2.22D82"""",
                     supportsCookies = false,
                     useGapis = true
                 )
@@ -388,7 +376,18 @@ class YouTubeAudioExtractor(
                     useGapis = true
                 )
             )
+            // Cookie-authenticated TVHTML5 & WEB clients (bypass VPN IP bot checks)
             if (hasCookies) {
+                add(
+                    PlayerClientProfile(
+                        label = "tv_auth",
+                        clientName = "TVHTML5",
+                        clientVersion = "5.20260707",
+                        clientId = "7",
+                        userAgent = cobaltUa,
+                        supportsCookies = true
+                    )
+                )
                 add(
                     PlayerClientProfile(
                         label = "web_auth",
@@ -534,8 +533,9 @@ class YouTubeAudioExtractor(
                     return Result.success(parsed)
                 }
                 lastError = "InnerTube ${profile.label} audio probe HTTP $code"
-            } else if (!parsed.hlsUrl.isNullOrBlank()) {
-                return Result.success(parsed)
+            }
+            if (!parsed.hlsUrl.isNullOrBlank()) {
+                return Result.success(parsed.copy(audioStreams = emptyList()))
             }
         }
 
@@ -764,8 +764,14 @@ class YouTubeAudioExtractor(
             }
         }
 
+        val searchClient = audioClientProvider().newBuilder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .callTimeout(10, TimeUnit.SECONDS)
+            .build()
+
         return runCatching {
-            audioClientProvider().newCall(reqBuilder.build()).execute().use { resp ->
+            searchClient.newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return@use emptyList()
                 val root = json.parseToJsonElement(resp.body?.string().orEmpty())
                 val out = mutableListOf<AudioCandidate>()

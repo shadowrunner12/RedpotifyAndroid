@@ -1,11 +1,16 @@
 package io.redpotify.app
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -155,10 +160,32 @@ fun RedpotifyRootShell(
         route = DetailRoute.YouTubeLogin
     }
 
+    val requestNotificationPermission = androidx.activity.compose.rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    var askedNotificationOnce by rememberSaveable { mutableStateOf(false) }
+
+    fun ensureNotificationPermission() {
+        if (askedNotificationOnce) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                askedNotificationOnce = true
+                requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
     val playTracks: (List<SpotifyTrack>, Int, Boolean) -> Unit = { list, idx, shuffle ->
+        ensureNotificationPermission()
         container.playerController.playTracks(list, idx, shuffle)
     }
     val playSingleFromList: (SpotifyTrack, List<SpotifyTrack>) -> Unit = { track, list ->
+        ensureNotificationPermission()
         val idx = list.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
         container.playerController.playTracks(list.ifEmpty { listOf(track) }, idx, false)
     }
@@ -334,7 +361,10 @@ fun RedpotifyRootShell(
                                 container = container,
                                 onOpenLogin = { route = DetailRoute.Login },
                                 onOpenLikedSongs = { route = DetailRoute.LikedSongs },
-                                onPlayTrack = { container.playerController.playSingle(it) },
+                                onPlayTrack = {
+                                    ensureNotificationPermission()
+                                    container.playerController.playSingle(it)
+                                },
                                 onOpenPlaylist = { route = DetailRoute.Playlist(it) },
                                 onOpenAlbum = { route = DetailRoute.Album(it) },
                                 onOpenArtist = { route = DetailRoute.Artist(it) }

@@ -2,6 +2,9 @@
 
 All notable changes to Redpotify for Android are documented here.
 
+## [1.1.2] - 2026-12-28
+- Fix playback stuck on loading (stop swallowing ExoPlayer prepare errors, fast client ordering, bounded timeouts, HLS fallback) and fix missing Media3 background playback notification bar (addSession, MediaController binding, Next/Previous ForwardingPlayer, Android 13+ POST_NOTIFICATIONS permission)
+
 ## [1.1.1] - 2026-12-28
 - Fix Home pull-to-refresh crash, remove duplicate Discover tab (keep all 18 genres inside Search), fix Netscape cookies.txt parser (BOM/CRLF/spaces + direct file import), and remove gap below MiniPlayer bar
 
