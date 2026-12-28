@@ -20,10 +20,18 @@ import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 
+enum class PlayerJsVariant(val jsPath: String, val cachePrefix: String) {
+    MAIN("player_ias.vflset/en_US/base.js", "main"),
+    TCL("player_ias_tcl.vflset/en_US/base.js", "tcl")
+}
+
 /**
  * Pure-Kotlin YouTube signature & `n`-parameter solver powered by QuackJS (`meow.nyx.quackjs`, GPL-3.0),
- * ported from RedTube. Downloads & compiles `base.js` once per 6 hours (disk-cached) and memoizes
- * distinct `s` and `n` challenges across all formats in a `/player` response.
+ * ported from RedTube and updated to match latest yt-dlp:
+ * - Supports both 5-digit STS (`player_ias.vflset/en_US/base.js`) and 8-digit `001` STS
+ *   (`player_ias_tcl.vflset/en_US/base.js`, required by `tv_downgraded`).
+ * - Downloads & compiles `base.js` once per 6 hours (disk-cached per variant) and memoizes
+ *   distinct `s` and `n` challenges across all formats in a `/player` response.
  */
 class YouTubeCipherSolver(
     private val clientProvider: () -> OkHttpClient,
@@ -31,10 +39,10 @@ class YouTubeCipherSolver(
 ) {
     companion object {
         private const val IFRAME_API_URL = "https://www.youtube.com/iframe_api"
-        private const val PLAYER_JS_TEMPLATE = "https://www.youtube.com/s/player/%s/player_ias.vflset/en_GB/base.js"
+        private const val PLAYER_JS_TEMPLATE = "https://www.youtube.com/s/player/%s/%s"
         private const val CACHE_TTL_MS = 6L * 60L * 60L * 1000L
         private val PLAYER_HASH_REGEX = Regex("""\\?/s\\?/player\\?/([a-zA-Z0-9_-]{8,16})\\?/""")
-        private val STS_REGEX = Regex("""(?:signatureTimestamp|sts)\s*[:=]\s*(\d{5,6})""")
+        private val STS_REGEX = Regex("""(?:signatureTimestamp|sts)\s*[:=]\s*(\d{5,9})""")
         private val N_PARAM_REGEX = Regex("""([?&])n=([^&]+)""")
     }
 
@@ -45,23 +53,29 @@ class YouTubeCipherSolver(
     )
 
     private val mutex = Mutex()
-
-    @Volatile
-    private var activeProgram: CachedProgram? = null
+    private val activePrograms = java.util.concurrent.ConcurrentHashMap<PlayerJsVariant, CachedProgram>()
 
     private val cipherCacheDir: File
         get() = File(cacheRootDir, "cipher_cache")
 
-    suspend fun getSignatureTimestamp(): Int? {
-        val state = ensureProgram(forceRefresh = false) ?: return null
+    suspend fun getSignatureTimestamp(
+        variant: PlayerJsVariant = PlayerJsVariant.MAIN,
+        preferredPlayerId: String? = null
+    ): Int? {
+        val state = ensureProgram(variant = variant, forceRefresh = false, preferredPlayerId = preferredPlayerId)
+            ?: return null
         return state.program?.signatureTimestamp ?: state.fallbackSts
     }
 
     fun invalidate() {
-        activeProgram = null
+        activePrograms.clear()
     }
 
-    suspend fun resolveFormatUrls(formats: List<JsonObject>): List<String?> = withContext(Dispatchers.Default) {
+    suspend fun resolveFormatUrls(
+        formats: List<JsonObject>,
+        variant: PlayerJsVariant = PlayerJsVariant.MAIN,
+        preferredPlayerId: String? = null
+    ): List<String?> = withContext(Dispatchers.Default) {
         if (formats.isEmpty()) return@withContext emptyList()
         val hasCipher = formats.any {
             it["url"]?.jsonPrimitive?.contentOrNull.isNullOrBlank() &&
@@ -76,10 +90,10 @@ class YouTubeCipherSolver(
                 obj["url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
             }
         }
-        var state = ensureProgram(forceRefresh = false)
+        var state = ensureProgram(variant = variant, forceRefresh = false, preferredPlayerId = preferredPlayerId)
         var resolved = resolveFormatUrlsWithProgram(formats, state?.program)
         if (hasCipher && resolved.all { it == null }) {
-            state = ensureProgram(forceRefresh = true)
+            state = ensureProgram(variant = variant, forceRefresh = true, preferredPlayerId = preferredPlayerId)
             resolved = resolveFormatUrlsWithProgram(formats, state?.program)
         }
         resolved
@@ -169,20 +183,25 @@ class YouTubeCipherSolver(
 
     private fun fastClient(): OkHttpClient = NetworkFactory.stripRetryInterceptor(clientProvider())
         .newBuilder()
-        .connectTimeout(3000, TimeUnit.MILLISECONDS)
-        .readTimeout(4000, TimeUnit.MILLISECONDS)
-        .callTimeout(5000, TimeUnit.MILLISECONDS)
+        .connectTimeout(4000, TimeUnit.MILLISECONDS)
+        .readTimeout(8000, TimeUnit.MILLISECONDS)
+        .callTimeout(10000, TimeUnit.MILLISECONDS)
         .build()
 
-    private suspend fun ensureProgram(forceRefresh: Boolean): CachedProgram? {
+    private suspend fun ensureProgram(
+        variant: PlayerJsVariant,
+        forceRefresh: Boolean,
+        preferredPlayerId: String?
+    ): CachedProgram? {
         if (!forceRefresh) {
-            activeProgram?.let { return it }
+            activePrograms[variant]?.let { return it }
         }
         return mutex.withLock {
             if (!forceRefresh) {
-                activeProgram?.let { return@withLock it }
+                activePrograms[variant]?.let { return@withLock it }
             }
-            val (playerJs, hash) = fetchOrReadPlayerJs(forceRefresh) ?: return@withLock null
+            val (playerJs, hash) = fetchOrReadPlayerJs(variant, forceRefresh, preferredPlayerId)
+                ?: return@withLock null
 
             val compiled = withContext(Dispatchers.Default) {
                 val prog = try {
@@ -197,14 +216,23 @@ class YouTubeCipherSolver(
                     ?: STS_REGEX.find(playerJs)?.groupValues?.getOrNull(1)?.toIntOrNull()
                 CachedProgram(hash = hash, program = prog, fallbackSts = fallbackSts)
             }
-            activeProgram = compiled
+            activePrograms[variant] = compiled
+            PlaybackDiagnosticsLog.log(
+                "CIPHER_READY",
+                "variant=${variant.cachePrefix} hash=$hash sts=${compiled.program?.signatureTimestamp ?: compiled.fallbackSts} compiled=${compiled.program != null}"
+            )
             compiled
         }
     }
 
-    private suspend fun fetchOrReadPlayerJs(forceRefresh: Boolean): Pair<String, String>? {
+    private suspend fun fetchOrReadPlayerJs(
+        variant: PlayerJsVariant,
+        forceRefresh: Boolean,
+        preferredPlayerId: String?
+    ): Pair<String, String>? {
         val dir = cipherCacheDir
-        val metaFile = File(dir, "current_hash.txt")
+        val prefix = variant.cachePrefix
+        val metaFile = File(dir, "current_hash_$prefix.txt")
         if (!forceRefresh && metaFile.exists()) {
             val cached = withContext(Dispatchers.IO) {
                 runCatching {
@@ -212,7 +240,7 @@ class YouTubeCipherSolver(
                     if (lines.size >= 2) {
                         val hash = lines[0].trim()
                         val ts = lines[1].trim().toLongOrNull() ?: 0L
-                        val jsFile = File(dir, "player_$hash.js")
+                        val jsFile = File(dir, "player_${prefix}_$hash.js")
                         if (hash.isNotEmpty() && (System.currentTimeMillis() - ts) < CACHE_TTL_MS && jsFile.exists()) {
                             val text = jsFile.readText()
                             if (text.length > 100_000) return@runCatching Pair(text, hash)
@@ -226,27 +254,29 @@ class YouTubeCipherSolver(
 
         val startMs = System.currentTimeMillis()
         val client = fastClient()
-        val iframeReq = Request.Builder()
-            .url(IFRAME_API_URL)
-            .header("User-Agent", OkHttpDownloader.USER_AGENT)
-            .build()
-        val hash = try {
-            client.awaitCancellableUse(iframeReq) { resp ->
-                if (!resp.isSuccessful) {
-                    PlaybackDiagnosticsLog.log("CIPHER_ERR", "iframe_api failed", httpCode = resp.code, durationMs = System.currentTimeMillis() - startMs)
-                    return@awaitCancellableUse null
+        val hash = preferredPlayerId?.takeIf { it.isNotBlank() } ?: run {
+            val iframeReq = Request.Builder()
+                .url(IFRAME_API_URL)
+                .header("User-Agent", OkHttpDownloader.USER_AGENT)
+                .build()
+            try {
+                client.awaitCancellableUse(iframeReq) { resp ->
+                    if (!resp.isSuccessful) {
+                        PlaybackDiagnosticsLog.log("CIPHER_ERR", "iframe_api failed", httpCode = resp.code, durationMs = System.currentTimeMillis() - startMs)
+                        return@awaitCancellableUse null
+                    }
+                    val body = resp.body?.string().orEmpty()
+                    PLAYER_HASH_REGEX.find(body)?.groupValues?.getOrNull(1)
                 }
-                val body = resp.body?.string().orEmpty()
-                PLAYER_HASH_REGEX.find(body)?.groupValues?.getOrNull(1)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                PlaybackDiagnosticsLog.logError("CIPHER_ERR", t)
+                null
             }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            PlaybackDiagnosticsLog.logError("CIPHER_ERR", t)
-            null
         } ?: return null
 
-        val jsUrl = String.format(PLAYER_JS_TEMPLATE, hash)
+        val jsUrl = String.format(PLAYER_JS_TEMPLATE, hash, variant.jsPath)
         val jsReq = Request.Builder()
             .url(jsUrl)
             .header("User-Agent", OkHttpDownloader.USER_AGENT)
@@ -254,7 +284,7 @@ class YouTubeCipherSolver(
         val playerJs = try {
             client.awaitCancellableUse(jsReq) { resp ->
                 if (!resp.isSuccessful) {
-                    PlaybackDiagnosticsLog.log("CIPHER_ERR", "base.js failed", httpCode = resp.code, durationMs = System.currentTimeMillis() - startMs)
+                    PlaybackDiagnosticsLog.log("CIPHER_ERR", "${variant.cachePrefix} base.js failed", httpCode = resp.code, durationMs = System.currentTimeMillis() - startMs)
                     return@awaitCancellableUse null
                 }
                 val body = resp.body?.string().orEmpty()
@@ -270,12 +300,12 @@ class YouTubeCipherSolver(
         withContext(Dispatchers.IO) {
             runCatching {
                 if (!dir.exists()) dir.mkdirs()
-                dir.listFiles()?.filter { it.name.startsWith("player_") && it.name != "player_$hash.js" }?.forEach { it.delete() }
-                File(dir, "player_$hash.js").writeText(playerJs)
+                dir.listFiles()?.filter { it.name.startsWith("player_${prefix}_") && it.name != "player_${prefix}_$hash.js" }?.forEach { it.delete() }
+                File(dir, "player_${prefix}_$hash.js").writeText(playerJs)
                 metaFile.writeText("$hash\n${System.currentTimeMillis()}")
             }
         }
-        PlaybackDiagnosticsLog.log("CIPHER_OK", "Fetched player $hash", durationMs = System.currentTimeMillis() - startMs)
+        PlaybackDiagnosticsLog.log("CIPHER_OK", "Fetched ${variant.cachePrefix} player $hash", durationMs = System.currentTimeMillis() - startMs)
         return Pair(playerJs, hash)
     }
 

@@ -60,6 +60,20 @@ object YouTubePlaybackHttp {
                 size > 256
         })
 
+    private val streamCookieHeaders: MutableMap<String, String> =
+        Collections.synchronizedMap(object : LinkedHashMap<String, String>(128, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
+                size > 256
+        })
+
+    fun registerStreamCookies(url: String, cookieHeader: String?) {
+        if (url.isBlank() || cookieHeader.isNullOrBlank()) return
+        streamCookieHeaders[streamKey(url)] = cookieHeader
+    }
+
+    internal fun resolveStreamCookies(rawUrl: String): String? =
+        streamCookieHeaders[streamKey(rawUrl)]
+
     fun extractPathParam(url: HttpUrl, key: String): String? {
         val segs = url.pathSegments
         for (i in 0 until segs.size - 1) {
@@ -81,20 +95,20 @@ object YouTubePlaybackHttp {
     private fun detectKnownClientUserAgent(rawUrl: String): String? {
         if (runCatching { YoutubeParsingHelper.isVisionOsStreamingUrl(rawUrl) }.getOrDefault(false)) {
             return runCatching { YoutubeParsingHelper.getVisionOsUserAgent(null) }
-                .getOrDefault("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15")
+                .getOrDefault("Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15")
         }
         val parsed = rawUrl.toHttpUrlOrNull() ?: return null
         return when (extractClientParam(parsed)?.uppercase()) {
-            "VISIONOS" -> runCatching { YoutubeParsingHelper.getVisionOsUserAgent(null) }
-                .getOrDefault("Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15")
+            "VISIONOS" -> "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
             "TVHTML5" -> "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
             "TVHTML5_SIMPLY_EMBEDDED_PLAYER" ->
                 "Mozilla/5.0 (PlayStation; PlayStation 4/12.02) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.4 Safari/605.1.15"
             "TVHTML5_SIMPLY" ->
                 "Mozilla/5.0 (PS4; Leanback Shell) Gecko/20100101 Firefox/65.0 LeanbackShell/01.00.01.75 Sony PS4/ (PS4, , no, CH)"
-            "ANDROID_VR" -> "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+            "MWEB" -> "Mozilla/5.0 (iPad; CPU OS 16_7_10 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1,gzip(gfe)"
+            "ANDROID_VR" -> "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
             "ANDROID" -> "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip"
-            "IOS" -> "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+            "IOS" -> "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
             else -> null
         }
     }
@@ -165,6 +179,7 @@ object YouTubePlaybackHttp {
                 }
 
                 val ua = resolveUserAgent(req.url.toString())
+                val streamCookie = resolveStreamCookies(req.url.toString())
                 val clientParam = extractClientParam(req.url)?.uppercase()
                 val urlIp = extractIpParam(req.url) ?: "?"
                 val isWebUrl = runCatching { YoutubeParsingHelper.isWebStreamingUrl(targetUrl) }.getOrDefault(false) ||
@@ -178,10 +193,15 @@ object YouTubePlaybackHttp {
                         .url(targetUrl)
                         .header("User-Agent", ua)
                     if (removeRangeHeader) b.removeHeader("Range")
+                    if (!streamCookie.isNullOrBlank()) {
+                        b.header("Cookie", streamCookie)
+                    }
+                    if (isWebUrl || !streamCookie.isNullOrBlank()) {
+                        b.header("Origin", YOUTUBE_ORIGIN)
+                        b.header("Referer", "$YOUTUBE_ORIGIN/")
+                    }
                     if (isWebUrl) {
                         b.header("TE", "trailers")
-                        b.header("Origin", YOUTUBE_ORIGIN)
-                        b.header("Referer", YOUTUBE_ORIGIN)
                         b.header("Sec-Fetch-Dest", "empty")
                         b.header("Sec-Fetch-Mode", "cors")
                         b.header("Sec-Fetch-Site", "cross-site")
@@ -212,10 +232,6 @@ object YouTubePlaybackHttp {
                     NetDiag.lastFailure = detail
                     PlaybackDiagnosticsLog.log("VIDEO_HTTP", detail, client = clientParam, httpCode = response.code)
                 }
-                // Media3 OkHttpDataSource skips `dataSpec.position` bytes whenever response.code == 200
-                // and position > 0, assuming the server ignored Range and returned the full file.
-                // Because `&range=start-end` makes googlevideo return 200 with ONLY the slice bytes,
-                // normalize 200 -> 206 Partial Content so OkHttpDataSource sets bytesToSkip = 0.
                 if (removeRangeHeader && response.code == 200) {
                     return@addInterceptor response.newBuilder()
                         .code(206)
@@ -270,8 +286,16 @@ object YouTubePlaybackHttp {
         return dashProbeClient.newCall(dashReq).execute().use { evaluateProbeResponse(it) }
     }
 
-    suspend fun probeStreamCancellable(base: OkHttpClient, url: String, userAgent: String): Int {
+    suspend fun probeStreamCancellable(
+        base: OkHttpClient,
+        url: String,
+        userAgent: String,
+        cookieHeader: String? = null
+    ): Int {
         registerStreamUserAgent(url, userAgent)
+        if (!cookieHeader.isNullOrBlank()) {
+            registerStreamCookies(url, cookieHeader)
+        }
         val probeClient = buildProbeClient(base, rangeAndRn = false)
         val req = Request.Builder()
             .url(url)
@@ -290,29 +314,46 @@ object YouTubePlaybackHttp {
 
     /**
      * Port of RedTube's full HLS chain probe (`master.m3u8 -> variant.m3u8 -> real media segment`).
-     * `manifest.googlevideo.com` often returns 200 even when the actual `rr*.googlevideo.com`
-     * media chunks return HTTP 403.
+     * Sends the exact same cookies, User-Agent, Origin/Referer, and X-Goog-Visitor-Id as the player
+     * request and registers them for ExoPlayer.
      */
     suspend fun probeHlsChainCancellable(
         base: OkHttpClient,
         hlsUrl: String,
         userAgent: String,
-        isGapis: Boolean
+        isGapis: Boolean,
+        cookieHeader: String? = null,
+        visitorData: String? = null
     ): Boolean {
+        registerStreamUserAgent(hlsUrl, userAgent)
+        if (!cookieHeader.isNullOrBlank()) {
+            registerStreamCookies(hlsUrl, cookieHeader)
+        }
         val hlsClient = NetworkFactory.stripRetryInterceptor(base).newBuilder()
             .connectTimeout(2500, TimeUnit.MILLISECONDS)
             .readTimeout(2500, TimeUnit.MILLISECONDS)
             .callTimeout(3500, TimeUnit.MILLISECONDS)
             .build()
 
-        suspend fun fetchText(url: String): String? {
-            val req = Request.Builder().url(url).header("User-Agent", userAgent).apply {
-                if (!isGapis) {
+        fun buildHlsRequest(url: String): Request = Request.Builder()
+            .url(url)
+            .header("User-Agent", userAgent)
+            .apply {
+                if (!isGapis || !cookieHeader.isNullOrBlank()) {
                     header("Origin", YOUTUBE_ORIGIN)
                     header("Referer", "$YOUTUBE_ORIGIN/")
                 }
-            }.build()
-            return hlsClient.awaitCancellableUse(req) { resp ->
+                if (!cookieHeader.isNullOrBlank()) {
+                    header("Cookie", cookieHeader)
+                }
+                if (!visitorData.isNullOrBlank()) {
+                    header("X-Goog-Visitor-Id", visitorData)
+                }
+            }
+            .build()
+
+        suspend fun fetchText(url: String): String? {
+            return hlsClient.awaitCancellableUse(buildHlsRequest(url)) { resp ->
                 if (!resp.isSuccessful) {
                     PlaybackDiagnosticsLog.log("HLS_PROBE", "Playlist HTTP ${resp.code}", httpCode = resp.code)
                     return@awaitCancellableUse null
@@ -326,19 +367,18 @@ object YouTubePlaybackHttp {
             .map { it.trim() }
             .firstOrNull { it.startsWith("http://") || it.startsWith("https://") }
             ?: return false
+        registerStreamUserAgent(variantUrl, userAgent)
+        if (!cookieHeader.isNullOrBlank()) registerStreamCookies(variantUrl, cookieHeader)
+
         val variantText = fetchText(variantUrl) ?: return false
         val chunkUrl = variantText.lineSequence()
             .map { it.trim() }
             .firstOrNull { it.startsWith("http://") || it.startsWith("https://") }
             ?: return false
         registerStreamUserAgent(chunkUrl, userAgent)
-        val chunkReq = Request.Builder().url(chunkUrl).header("User-Agent", userAgent).apply {
-            if (!isGapis) {
-                header("Origin", YOUTUBE_ORIGIN)
-                header("Referer", "$YOUTUBE_ORIGIN/")
-            }
-        }.build()
-        return hlsClient.awaitCancellableUse(chunkReq) { resp ->
+        if (!cookieHeader.isNullOrBlank()) registerStreamCookies(chunkUrl, cookieHeader)
+
+        return hlsClient.awaitCancellableUse(buildHlsRequest(chunkUrl)) { resp ->
             if (!resp.isSuccessful) {
                 val host = resp.request.url.host.lowercase()
                 NetDiag.lastFailure = "HTTP ${resp.code} c=${extractClientParam(resp.request.url) ?: "null"} urlIp=${extractIpParam(resp.request.url) ?: "?"} dns=${NetDiag.resolvedFor(host)}"

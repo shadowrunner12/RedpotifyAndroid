@@ -35,6 +35,9 @@ import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeSearchQu
 import org.schabi.newpipe.extractor.stream.AudioTrackType
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import io.redpotify.app.data.youtube.potoken.RedpotifyPoTokenProvider
+import io.redpotify.app.data.youtube.potoken.WebPoTokens
+import org.schabi.newpipe.extractor.services.youtube.extractors.YoutubeStreamExtractor
 import java.io.File
 import java.security.SecureRandom
 import java.util.Collections
@@ -89,6 +92,7 @@ class YouTubeAudioExtractor(
     companion object {
         private val initialized = AtomicBoolean(false)
         private const val STREAM_CACHE_TTL_MS = 20L * 60L * 1000L
+        private const val PAGE_CFG_TTL_MS = 15L * 60L * 1000L
         private const val MAX_CACHE_SIZE = 48
         const val DEFAULT_TOTAL_BUDGET_MS = 20_000L
         private const val PREFS_NAME = "redpotify_yt_diag"
@@ -97,8 +101,11 @@ class YouTubeAudioExtractor(
         private const val PLAYER_URL = "$ORIGIN/youtubei/v1/player?prettyPrint=false"
         private const val GAPIS_PLAYER_URL = "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false"
         private const val ACCOUNT_MENU_URL = "$ORIGIN/youtubei/v1/account/account_menu?prettyPrint=false"
-        private const val WEB_CLIENT_VERSION = "2.20260805.01.00"
-        private const val VISIONOS_CLIENT_VERSION = "1.04"
+        // Exact client versions from yt-dlp master yt_dlp/extractor/youtube/_base.py
+        private const val WEB_CLIENT_VERSION = "2.20260708.00.00"
+        private const val MWEB_CLIENT_VERSION = "2.20260708.05.00"
+        private const val TV_DOWNGRADED_VERSION = "5.20260707"
+        private const val VISIONOS_CLIENT_VERSION = "1.02"
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     }
 
@@ -110,12 +117,26 @@ class YouTubeAudioExtractor(
         val userAgent: String,
         val extraClientJson: String = "",
         val supportsCookies: Boolean = false,
-        val useGapis: Boolean = false
+        val useGapis: Boolean = false,
+        val requireJsPlayer: Boolean = true,
+        val jsVariant: PlayerJsVariant = PlayerJsVariant.MAIN,
+        val usesPoToken: Boolean = false,
+        val discardFetchedConfig: Boolean = false
     )
 
     private val prefs = runCatching {
         appContext?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }.getOrNull()
+
+    private val poTokenProvider: RedpotifyPoTokenProvider? = appContext?.let {
+        RedpotifyPoTokenProvider(it, audioClientProvider)
+    }
+
+    @Volatile
+    private var cachedPageConfigKey: String? = null
+
+    @Volatile
+    private var cachedPageConfig: YouTubePageConfig? = null
 
     @Volatile
     var lastWorkingClient: String? = prefs?.getString(KEY_LAST_WORKING_CLIENT, null)?.takeIf { it.isNotBlank() }
@@ -131,6 +152,9 @@ class YouTubeAudioExtractor(
     fun resetClientMemory() {
         lastWorkingClient = null
         visionOsCooldownUntilMs = 0L
+        cachedPageConfig = null
+        cachedPageConfigKey = null
+        poTokenProvider?.invalidate()
         runCatching {
             prefs?.edit()?.remove(KEY_LAST_WORKING_CLIENT)?.apply()
         }
@@ -180,6 +204,9 @@ class YouTubeAudioExtractor(
                 loc,
                 country
             )
+            poTokenProvider?.let { provider ->
+                runCatching { YoutubeStreamExtractor.setPoTokenProvider(provider) }
+            }
         }
     }
 
@@ -191,6 +218,9 @@ class YouTubeAudioExtractor(
         streamCache.clear()
         visitorDataByClient.clear()
         visionOsCooldownUntilMs = 0L
+        cachedPageConfig = null
+        cachedPageConfigKey = null
+        poTokenProvider?.invalidate()
     }
 
     fun invalidateStream(videoId: String) {
@@ -506,6 +536,67 @@ class YouTubeAudioExtractor(
             }
         }
 
+    private suspend fun fetchPageConfig(
+        noRetryBase: OkHttpClient,
+        ytSession: YouTubeSession?,
+        videoId: String
+    ): YouTubePageConfig? {
+        val cacheKey = ytSession?.cookieHeader?.hashCode()?.toString() ?: "anon"
+        val now = System.currentTimeMillis()
+        val cached = cachedPageConfig
+        if (cached != null && cachedPageConfigKey == cacheKey && (now - cached.fetchedAtMs) < PAGE_CFG_TTL_MS) {
+            return cached
+        }
+
+        val startMs = System.currentTimeMillis()
+        val pageClient = noRetryBase.newBuilder()
+            .connectTimeout(3000, TimeUnit.MILLISECONDS)
+            .readTimeout(4000, TimeUnit.MILLISECONDS)
+            .callTimeout(5000, TimeUnit.MILLISECONDS)
+            .build()
+        val reqBuilder = Request.Builder()
+            .url("$effectiveOrigin/watch?v=$videoId")
+            .header("User-Agent", OkHttpDownloader.USER_AGENT)
+            .header("Accept-Language", "en-US,en;q=0.9")
+
+        if (ytSession != null && ytSession.cookieHeader.isNotBlank()) {
+            val cookie = if (ytSession.cookieHeader.contains("SOCS=")) {
+                ytSession.cookieHeader
+            } else {
+                "${ytSession.cookieHeader}; SOCS=CAI"
+            }
+            reqBuilder.header("Cookie", cookie)
+        } else {
+            reqBuilder.header("Cookie", "SOCS=CAI")
+        }
+
+        val parsed = try {
+            pageClient.awaitCancellableUse(reqBuilder.build()) { resp ->
+                if (!resp.isSuccessful) return@awaitCancellableUse null
+                val html = resp.body?.string().orEmpty()
+                YouTubeAuthHelper.extractYtCfg(html)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            PlaybackDiagnosticsLog.logError("YTCFG_ERR", t)
+            null
+        }
+
+        if (parsed != null) {
+            cachedPageConfig = parsed
+            cachedPageConfigKey = cacheKey
+            PlaybackDiagnosticsLog.log(
+                "YTCFG",
+                "logged_in=${parsed.loggedIn} hasVisitor=${!parsed.visitorData.isNullOrBlank()} " +
+                    "hasDataSync=${!parsed.dataSyncId.isNullOrBlank()} authUser=${parsed.sessionIndex ?: 0} " +
+                    "sts=${parsed.sts} pid=${parsed.playerId}",
+                durationMs = System.currentTimeMillis() - startMs
+            )
+        }
+        return parsed
+    }
+
     private suspend fun resolveViaInnerTube(
         videoId: String,
         ytSession: YouTubeSession?,
@@ -521,46 +612,99 @@ class YouTubeAudioExtractor(
             .callTimeout(5000, TimeUnit.MILLISECONDS)
             .build()
 
-        val visionOsUa = runCatching { YoutubeParsingHelper.getVisionOsUserAgent(null) }
-            .getOrDefault("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15")
-        val iosUa = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
-        val androidVrUa =
-            "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+        // Exact user agents & contexts from yt-dlp master yt_dlp/extractor/youtube/_base.py
         val cobaltUa = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
         val tizenUa =
             "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1"
         val safariUa =
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15,gzip(gfe)"
+        val mwebUa =
+            "Mozilla/5.0 (iPad; CPU OS 16_7_10 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1,gzip(gfe)"
+        val visionOsUa =
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
 
         val now = System.currentTimeMillis()
         val hasCookies = ytSession != null && ytSession.cookieHeader.isNotBlank()
+        val ytcfg = withTimeoutOrNull(4_500L) {
+            fetchPageConfig(noRetryBase, ytSession, videoId)
+        }
+        val dynamicWebVersion = ytcfg?.clientVersion?.takeIf { it.startsWith("2.") } ?: WEB_CLIENT_VERSION
 
         val baseProfiles = buildList {
-            // When signed in, try cookie-authenticated clients FIRST so VPN bot-checks
-            // on anonymous clients never starve them or falsely blame saved cookies.
             if (hasCookies) {
+                // Cookie path (exact yt-dlp _DEFAULT_AUTHED_CLIENTS + web_safari/mweb with PO Token)
                 add(
                     PlayerClientProfile(
-                        label = "tv_auth",
+                        label = "tv_downgraded",
                         clientName = "TVHTML5",
-                        clientVersion = "5.20260707",
+                        clientVersion = TV_DOWNGRADED_VERSION,
                         clientId = "7",
                         userAgent = cobaltUa,
-                        supportsCookies = true
+                        supportsCookies = true,
+                        requireJsPlayer = true,
+                        jsVariant = PlayerJsVariant.TCL, // FORCE_STS_SUFFIX = '001' (8-digit STS)
+                        usesPoToken = false,
+                        discardFetchedConfig = true
                     )
                 )
                 add(
                     PlayerClientProfile(
-                        label = "web_safari_auth",
+                        label = "web_safari",
                         clientName = "WEB",
-                        clientVersion = WEB_CLIENT_VERSION,
+                        clientVersion = dynamicWebVersion,
                         clientId = "1",
                         userAgent = safariUa,
                         extraClientJson = ""","userAgent":"$safariUa"""",
-                        supportsCookies = true
+                        supportsCookies = true,
+                        requireJsPlayer = true,
+                        jsVariant = PlayerJsVariant.MAIN,
+                        usesPoToken = true
+                    )
+                )
+                add(
+                    PlayerClientProfile(
+                        label = "mweb",
+                        clientName = "MWEB",
+                        clientVersion = MWEB_CLIENT_VERSION,
+                        clientId = "2",
+                        userAgent = mwebUa,
+                        extraClientJson = ""","userAgent":"$mwebUa"""",
+                        supportsCookies = true,
+                        requireJsPlayer = true,
+                        jsVariant = PlayerJsVariant.MAIN,
+                        usesPoToken = true
+                    )
+                )
+                add(
+                    PlayerClientProfile(
+                        label = "web",
+                        clientName = "WEB",
+                        clientVersion = dynamicWebVersion,
+                        clientId = "1",
+                        userAgent = OkHttpDownloader.USER_AGENT,
+                        supportsCookies = true,
+                        requireJsPlayer = true,
+                        jsVariant = PlayerJsVariant.MAIN,
+                        usesPoToken = true
                     )
                 )
             }
+            // Anonymous path (exact yt-dlp _DEFAULT_CLIENTS: tv_samsung, visionos)
+            add(
+                PlayerClientProfile(
+                    label = "tv_samsung",
+                    clientName = "TVHTML5",
+                    clientVersion = TV_DOWNGRADED_VERSION,
+                    clientId = "7",
+                    userAgent = tizenUa,
+                    extraClientJson = ""","deviceMake":"Samsung","deviceModel":"UKS9800","osName":"Tizen","osVersion":"2.4.0","userAgent":"$tizenUa"""",
+                    supportsCookies = false,
+                    requireJsPlayer = true,
+                    jsVariant = PlayerJsVariant.MAIN,
+                    usesPoToken = false,
+                    discardFetchedConfig = true
+                )
+            )
             if (now >= visionOsCooldownUntilMs) {
                 add(
                     PlayerClientProfile(
@@ -569,77 +713,20 @@ class YouTubeAudioExtractor(
                         clientVersion = VISIONOS_CLIENT_VERSION,
                         clientId = "101",
                         userAgent = visionOsUa,
-                        extraClientJson = ""","clientScreen":"WATCH","platform":"MOBILE","deviceMake":"Apple","deviceModel":"RealityDevice17,1","osName":"visionOS","osVersion":"26.6.0.23O770"""",
+                        extraClientJson = ""","deviceMake":"Apple","deviceModel":"RealityDevice17,1","osName":"visionOS","osVersion":"26.5.23O471"""",
                         supportsCookies = false,
-                        useGapis = true
-                    )
-                )
-            }
-            add(
-                PlayerClientProfile(
-                    label = "android_vr",
-                    clientName = "ANDROID_VR",
-                    clientVersion = "1.60.19",
-                    clientId = "28",
-                    userAgent = androidVrUa,
-                    extraClientJson = ""","deviceMake":"Oculus","deviceModel":"Quest 3","osName":"Android","osVersion":"12L","androidSdkVersion":32""",
-                    supportsCookies = false,
-                    useGapis = true
-                )
-            )
-            add(
-                PlayerClientProfile(
-                    label = "ios",
-                    clientName = "IOS",
-                    clientVersion = "20.10.4",
-                    clientId = "5",
-                    userAgent = iosUa,
-                    extraClientJson = ""","deviceMake":"Apple","deviceModel":"iPhone16,2","osName":"iPhone","osVersion":"18.3.2.22D82"""",
-                    supportsCookies = false,
-                    useGapis = true
-                )
-            )
-            add(
-                PlayerClientProfile(
-                    label = "android",
-                    clientName = "ANDROID",
-                    clientVersion = "20.10.38",
-                    clientId = "3",
-                    userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
-                    extraClientJson = ""","androidSdkVersion":34,"osName":"Android","osVersion":"14"""",
-                    supportsCookies = false,
-                    useGapis = true
-                )
-            )
-            if (hasCookies) {
-                add(
-                    PlayerClientProfile(
-                        label = "web_auth",
-                        clientName = "WEB",
-                        clientVersion = WEB_CLIENT_VERSION,
-                        clientId = "1",
-                        userAgent = OkHttpDownloader.USER_AGENT,
-                        supportsCookies = true
-                    )
-                )
-            } else {
-                add(
-                    PlayerClientProfile(
-                        label = "tv_tizen",
-                        clientName = "TVHTML5",
-                        clientVersion = "5.20260707",
-                        clientId = "7",
-                        userAgent = tizenUa,
-                        extraClientJson = ""","deviceMake":"Samsung","deviceModel":"SmartTV","osName":"Tizen","osVersion":"2.4.0","userAgent":"$tizenUa"""",
-                        supportsCookies = false
+                        useGapis = true,
+                        requireJsPlayer = false,
+                        usesPoToken = false
                     )
                 )
             }
         }
 
         val profiles = orderProfilesByLastWorking(baseProfiles, lastWorkingClient)
-        var sigTimestamp: Int? = null
-        var sigTimestampLoaded = false
+        val stsByVariant = mutableMapOf<PlayerJsVariant, Int?>()
+        var cachedPoTokens: WebPoTokens? = null
+        var poTokenAttempted = false
         var lastError = "Could not extract audio streams"
 
         for (profile in profiles) {
@@ -650,22 +737,78 @@ class YouTubeAudioExtractor(
             }
 
             val stepStartMs = System.currentTimeMillis()
-            if (!profile.useGapis && !sigTimestampLoaded) {
-                val stsBudget = remainingMs.coerceAtMost(4_500L)
-                sigTimestamp = withTimeoutOrNull(stsBudget) {
-                    cipherSolver?.getSignatureTimestamp()
+            val sts: Int? = if (profile.requireJsPlayer) {
+                stsByVariant.getOrPut(profile.jsVariant) {
+                    // Use ytcfg STS immediately if it matches the required variant (8-digit 001 for TCL, 5-digit for MAIN)
+                    val cfgSts = ytcfg?.sts
+                    val cfgMatches = cfgSts != null && when (profile.jsVariant) {
+                        PlayerJsVariant.TCL -> cfgSts.toString().endsWith("001") && cfgSts.toString().length >= 8
+                        PlayerJsVariant.MAIN -> cfgSts.toString().length in 5..6
+                    }
+                    if (cfgMatches) {
+                        cfgSts
+                    } else {
+                        val stsBudget = remainingMs.coerceAtMost(7_500L)
+                        withTimeoutOrNull(stsBudget) {
+                            cipherSolver?.getSignatureTimestamp(
+                                variant = profile.jsVariant,
+                                preferredPlayerId = ytcfg?.playerId
+                            )
+                        } ?: cfgSts
+                    }
                 }
-                sigTimestampLoaded = true
+            } else {
+                null
             }
-            val stsBlock = if (!profile.useGapis && sigTimestamp != null && sigTimestamp > 0) {
-                """"playbackContext":{"contentPlaybackContext":{"signatureTimestamp":$sigTimestamp}},"""
+
+            val stsBlock = if (sts != null && sts > 0) {
+                """"playbackContext":{"contentPlaybackContext":{"signatureTimestamp":$sts}},"""
             } else {
                 ""
             }
+
             val cpn = if (profile.useGapis) randomNonce(16) else null
-            val visitorData = if (profile.useGapis) fetchVisitorData(noRetryBase, profile) else null
-            val visitorBlock = if (visitorData != null) ""","visitorData":"$visitorData"""" else ""
+            val visitorData = if (profile.supportsCookies) {
+                ytcfg?.visitorData ?: fetchVisitorData(noRetryBase, profile)
+            } else if (profile.useGapis) {
+                fetchVisitorData(noRetryBase, profile)
+            } else {
+                ytcfg?.visitorData ?: fetchVisitorData(noRetryBase, profile)
+            }
+
+            // Mint BotGuard PO Token once when needed by web_safari / mweb / web
+            val poTokens: WebPoTokens? = if (profile.usesPoToken && poTokenProvider != null) {
+                if (!poTokenAttempted) {
+                    poTokenAttempted = true
+                    val binding = if (hasCookies) {
+                        ytcfg?.dataSyncId ?: ytcfg?.userSessionId ?: visitorData
+                    } else {
+                        visitorData
+                    }
+                    if (!binding.isNullOrBlank()) {
+                        val potBudget = (deadlineMs - System.currentTimeMillis()).coerceIn(2_000L, 6_000L)
+                        cachedPoTokens = withTimeoutOrNull(potBudget) {
+                            poTokenProvider.getPoTokens(videoId = videoId, sessionBinding = binding)
+                        }
+                        PlaybackDiagnosticsLog.log(
+                            "POT",
+                            "mint=${if (cachedPoTokens != null) "ok" else "none"} signedIn=$hasCookies",
+                            client = profile.label
+                        )
+                    }
+                }
+                cachedPoTokens
+            } else {
+                null
+            }
+
+            val visitorBlock = if (!visitorData.isNullOrBlank()) ""","visitorData":"$visitorData"""" else ""
             val cpnBlock = if (cpn != null) """"cpn":"$cpn",""" else ""
+            val potBlock = if (poTokens != null) {
+                """"serviceIntegrityDimensions":{"poToken":"${poTokens.playerPoToken}"},"""
+            } else {
+                ""
+            }
 
             val payload = """
                 {
@@ -681,6 +824,7 @@ class YouTubeAudioExtractor(
                   "videoId": "$videoId",
                   $cpnBlock
                   $stsBlock
+                  $potBlock
                   "contentCheckOk": true,
                   "racyCheckOk": true
                 }
@@ -700,22 +844,39 @@ class YouTubeAudioExtractor(
                 .header("X-Youtube-Client-Name", profile.clientId)
                 .header("X-Youtube-Client-Version", profile.clientVersion)
 
+            if (!visitorData.isNullOrBlank()) {
+                reqBuilder.header("X-Goog-Visitor-Id", visitorData)
+            }
+
+            var activeCookieHeader: String? = null
             if (profile.supportsCookies && ytSession != null && ytSession.cookieHeader.isNotBlank()) {
                 val cookie = if (ytSession.cookieHeader.contains("SOCS=")) {
                     ytSession.cookieHeader
                 } else {
                     "${ytSession.cookieHeader}; SOCS=CAI"
                 }
+                activeCookieHeader = cookie
                 reqBuilder
                     .header("Origin", effectiveOrigin)
                     .header("Referer", "$effectiveOrigin/watch?v=$videoId")
                     .header("Cookie", cookie)
                     .header("X-Origin", effectiveOrigin)
-                    .header("X-Goog-AuthUser", "0")
+                    .header("X-Goog-AuthUser", (ytcfg?.sessionIndex ?: 0).toString())
+                ytcfg?.delegatedSessionId?.takeIf { it.isNotBlank() }?.let { pageId ->
+                    reqBuilder.header("X-Goog-PageId", pageId)
+                }
+                if (ytcfg?.loggedIn == true) {
+                    reqBuilder.header("X-Youtube-Bootstrap-Logged-In", "true")
+                }
                 if (ytSession.sapisid.isNotBlank()) {
                     reqBuilder.header(
                         "Authorization",
-                        YouTubeAuthHelper.buildFullAuthHeader(ytSession.cookieHeader, ytSession.sapisid)
+                        YouTubeAuthHelper.buildFullAuthHeader(
+                            cookieHeader = ytSession.cookieHeader,
+                            fallbackSapisid = ytSession.sapisid,
+                            origin = effectiveOrigin,
+                            userSessionId = ytcfg?.userSessionId
+                        )
                     )
                 }
             }
@@ -755,6 +916,18 @@ class YouTubeAudioExtractor(
             if (rawBody.isNullOrBlank()) continue
 
             val root = runCatching { json.parseToJsonElement(rawBody) as? JsonObject }.getOrNull() ?: continue
+            val responseContext = root["responseContext"] as? JsonObject
+            val mainWebCtx = responseContext?.get("mainAppWebResponseContext") as? JsonObject
+            val loggedOutFlag = mainWebCtx?.get("loggedOut")?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
+            val loggedInLabel = when (loggedOutFlag) {
+                true -> "0"
+                false -> "1"
+                null -> "?"
+            }
+            if (profile.supportsCookies && loggedOutFlag == true) {
+                onCookieAuthRejected()
+            }
+
             val playability = root["playabilityStatus"] as? JsonObject
             val status = playability?.get("status")?.jsonPrimitive?.contentOrNull.orEmpty()
             val reason = playability?.get("reason")?.jsonPrimitive?.contentOrNull.orEmpty()
@@ -772,10 +945,10 @@ class YouTubeAudioExtractor(
                     visionOsCooldownUntilMs = System.currentTimeMillis() + 10L * 60L * 1000L
                 }
                 lastError = "InnerTube ${profile.label}: $status ${reason.take(120)}".trim()
-                attemptSummary.add("${profile.label}: $status")
+                attemptSummary.add("${profile.label}: $status(li=$loggedInLabel)")
                 PlaybackDiagnosticsLog.log(
                     "IT_PLAYABILITY",
-                    "$status ${reason.take(80)}",
+                    "$status logged_in=$loggedInLabel ${reason.take(80)}",
                     client = profile.label,
                     httpCode = httpCode,
                     durationMs = System.currentTimeMillis() - stepStartMs
@@ -787,18 +960,36 @@ class YouTubeAudioExtractor(
                 root = root,
                 videoId = videoId,
                 userAgent = profile.userAgent,
-                urlSuffix = if (cpn != null) "&cpn=$cpn" else ""
+                urlSuffix = if (cpn != null) "&cpn=$cpn" else "",
+                jsVariant = profile.jsVariant,
+                preferredPlayerId = ytcfg?.playerId,
+                streamingPoToken = poTokens?.streamingPoToken
             ) ?: continue
 
-            parsed.audioStreams.forEach { YouTubePlaybackHttp.registerStreamUserAgent(it.url, profile.userAgent) }
-            parsed.hlsUrl?.let { YouTubePlaybackHttp.registerStreamUserAgent(it, profile.userAgent) }
+            parsed.audioStreams.forEach { opt ->
+                YouTubePlaybackHttp.registerStreamUserAgent(opt.url, profile.userAgent)
+                if (activeCookieHeader != null) {
+                    YouTubePlaybackHttp.registerStreamCookies(opt.url, activeCookieHeader)
+                }
+            }
+            parsed.hlsUrl?.let { hls ->
+                YouTubePlaybackHttp.registerStreamUserAgent(hls, profile.userAgent)
+                if (activeCookieHeader != null) {
+                    YouTubePlaybackHttp.registerStreamCookies(hls, activeCookieHeader)
+                }
+            }
 
             val candidate = parsed.audioStreams.firstOrNull { it.isOriginal } ?: parsed.audioStreams.firstOrNull()
             if (candidate != null) {
                 val probeStartMs = System.currentTimeMillis()
                 val probeCode = try {
                     withTimeoutOrNull(3_800L) {
-                        YouTubePlaybackHttp.probeStreamCancellable(noRetryBase, candidate.url, profile.userAgent)
+                        YouTubePlaybackHttp.probeStreamCancellable(
+                            base = noRetryBase,
+                            url = candidate.url,
+                            userAgent = profile.userAgent,
+                            cookieHeader = activeCookieHeader
+                        )
                     } ?: 408
                 } catch (ce: CancellationException) {
                     throw ce
@@ -813,7 +1004,7 @@ class YouTubeAudioExtractor(
                 }
                 PlaybackDiagnosticsLog.log(
                     "PROBE",
-                    "probe ${if (probeCode in 200..299) "ok" else "fail"} (${candidate.bitrateKbps}kbps ${candidate.mimeType})",
+                    "probe ${if (probeCode in 200..299) "ok" else "fail"} logged_in=$loggedInLabel (${candidate.bitrateKbps}kbps ${candidate.mimeType})",
                     client = profile.label,
                     httpCode = probeCode,
                     durationMs = System.currentTimeMillis() - probeStartMs
@@ -823,7 +1014,7 @@ class YouTubeAudioExtractor(
                     return Result.success(parsed)
                 }
                 lastError = "InnerTube ${profile.label} audio probe HTTP $probeCode"
-                attemptSummary.add("${profile.label}: probe $probeCode")
+                attemptSummary.add("${profile.label}: probe $probeCode(li=$loggedInLabel)")
             }
             if (!parsed.hlsUrl.isNullOrBlank()) {
                 val hlsStartMs = System.currentTimeMillis()
@@ -833,7 +1024,9 @@ class YouTubeAudioExtractor(
                             base = noRetryBase,
                             hlsUrl = parsed.hlsUrl,
                             userAgent = profile.userAgent,
-                            isGapis = profile.useGapis
+                            isGapis = profile.useGapis,
+                            cookieHeader = activeCookieHeader,
+                            visitorData = visitorData
                         )
                     } ?: false
                 } catch (ce: CancellationException) {
@@ -844,7 +1037,7 @@ class YouTubeAudioExtractor(
                 }
                 PlaybackDiagnosticsLog.log(
                     "IT_HLS",
-                    "hls probe ${if (hlsOk) "ok" else "fail"}",
+                    "hls probe ${if (hlsOk) "ok" else "fail"} logged_in=$loggedInLabel",
                     client = profile.label,
                     durationMs = System.currentTimeMillis() - hlsStartMs
                 )
@@ -853,7 +1046,7 @@ class YouTubeAudioExtractor(
                     return Result.success(parsed.copy(audioStreams = emptyList()))
                 }
                 lastError = "InnerTube ${profile.label} HLS segment rejected"
-                attemptSummary.add("${profile.label}: hls fail")
+                attemptSummary.add("${profile.label}: hls fail(li=$loggedInLabel)")
             }
         }
 
@@ -864,7 +1057,10 @@ class YouTubeAudioExtractor(
         root: JsonObject,
         videoId: String,
         userAgent: String,
-        urlSuffix: String
+        urlSuffix: String,
+        jsVariant: PlayerJsVariant = PlayerJsVariant.MAIN,
+        preferredPlayerId: String? = null,
+        streamingPoToken: String? = null
     ): ResolvedAudioStreams? {
         val streamingData = root["streamingData"] as? JsonObject ?: return null
         val details = root["videoDetails"] as? JsonObject
@@ -872,7 +1068,8 @@ class YouTubeAudioExtractor(
         val uploader = details?.get("author")?.jsonPrimitive?.contentOrNull.orEmpty()
         val durationSecs = details?.get("lengthSeconds")?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L
         val safeDur = durationSecs.coerceAtLeast(1L)
-        val hlsUrl = streamingData["hlsManifestUrl"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val rawHlsUrl = streamingData["hlsManifestUrl"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val hlsUrl = rawHlsUrl
 
         val adaptiveAudioObjs = (streamingData["adaptiveFormats"] as? JsonArray).orEmpty()
             .mapNotNull { it as? JsonObject }
@@ -887,7 +1084,11 @@ class YouTubeAudioExtractor(
         val targetObjs = adaptiveAudioObjs.ifEmpty { muxedFallbackObjs }
 
         val resolvedUrls = if (cipherSolver != null && targetObjs.isNotEmpty()) {
-            cipherSolver.resolveFormatUrls(targetObjs)
+            cipherSolver.resolveFormatUrls(
+                formats = targetObjs,
+                variant = jsVariant,
+                preferredPlayerId = preferredPlayerId
+            )
         } else {
             targetObjs.map { it["url"]?.jsonPrimitive?.contentOrNull?.takeIf { u -> u.isNotBlank() } }
         }
@@ -896,7 +1097,11 @@ class YouTubeAudioExtractor(
         for (i in targetObjs.indices) {
             val obj = targetObjs[i]
             val rawUrl = resolvedUrls.getOrNull(i) ?: continue
-            val finalUrl = if (urlSuffix.isNotEmpty() && !rawUrl.contains("cpn=")) rawUrl + urlSuffix else rawUrl
+            var finalUrl = if (urlSuffix.isNotEmpty() && !rawUrl.contains("cpn=")) rawUrl + urlSuffix else rawUrl
+            if (!streamingPoToken.isNullOrBlank() && !finalUrl.contains("&pot=") && !finalUrl.contains("?pot=")) {
+                val sep = if (finalUrl.contains("?")) "&" else "?"
+                finalUrl += "${sep}pot=$streamingPoToken"
+            }
             val mimeFull = obj["mimeType"]?.jsonPrimitive?.contentOrNull ?: "audio/mp4"
             val mime = mimeFull.substringBefore(";").trim().ifBlank { "audio/mp4" }
             val bitrateBps = obj["averageBitrate"]?.jsonPrimitive?.intOrNull

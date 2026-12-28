@@ -38,3 +38,8 @@
 
 # Glance AppWidget
 -keep class io.redpotify.app.widget.** { *; }
+
+# BotGuard WebView PoToken JavaScript bridge
+-keepclassmembers class io.redpotify.app.data.youtube.potoken.PoTokenWebView {
+    @android.webkit.JavascriptInterface <methods>;
+}

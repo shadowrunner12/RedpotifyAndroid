@@ -186,35 +186,138 @@ object YouTubeAuthHelper {
         }
     }
 
+    fun parseDataSyncId(dataSyncId: String?): Pair<String?, String?> {
+        if (dataSyncId.isNullOrBlank()) return null to null
+        val sep = dataSyncId.indexOf("||")
+        if (sep < 0) return null to dataSyncId.trim().takeIf { it.isNotEmpty() }
+        val first = dataSyncId.substring(0, sep).trim().takeIf { it.isNotEmpty() }
+        val second = dataSyncId.substring(sep + 2).trim().takeIf { it.isNotEmpty() }
+        return if (second != null) first to second else null to first
+    }
+
+    private val YTCFG_SET_REGEX = Regex("""ytcfg\.set\s*\(\s*(\{.+?\})\s*\)\s*;""", setOf(RegexOption.DOT_MATCHES_ALL))
+    private val PLAYER_ID_IN_URL_REGEX = Regex("""/s/player/([a-zA-Z0-9_-]{8,16})/""")
+    private val jsonParser = Json { ignoreUnknownKeys = true }
+
+    fun extractYtCfg(html: String): YouTubePageConfig? {
+        if (html.isBlank()) return null
+        var visitorData: String? = null
+        var dataSyncId: String? = null
+        var delegatedSessionId: String? = null
+        var userSessionId: String? = null
+        var sessionIndex: Int? = null
+        var clientVersion: String? = null
+        var sts: Int? = null
+        var playerId: String? = null
+        var loggedIn: Boolean? = null
+
+        for (match in YTCFG_SET_REGEX.findAll(html)) {
+            val obj = runCatching { jsonParser.parseToJsonElement(match.groupValues[1]) as? JsonObject }.getOrNull()
+                ?: continue
+            val ctxClient = (obj["INNERTUBE_CONTEXT"] as? JsonObject)?.get("client") as? JsonObject
+            if (visitorData == null) {
+                visitorData = obj["VISITOR_DATA"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: ctxClient?.get("visitorData")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            }
+            if (dataSyncId == null) {
+                dataSyncId = obj["DATASYNC_ID"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            }
+            if (delegatedSessionId == null) {
+                delegatedSessionId = obj["DELEGATED_SESSION_ID"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            }
+            if (userSessionId == null) {
+                userSessionId = obj["USER_SESSION_ID"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            }
+            if (sessionIndex == null) {
+                sessionIndex = obj["SESSION_INDEX"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+            }
+            if (clientVersion == null) {
+                clientVersion = obj["INNERTUBE_CLIENT_VERSION"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: ctxClient?.get("clientVersion")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            }
+            if (sts == null) {
+                sts = obj["STS"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+            }
+            if (playerId == null) {
+                val jsUrl = obj["PLAYER_JS_URL"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["jsUrl"]?.jsonPrimitive?.contentOrNull
+                if (!jsUrl.isNullOrBlank()) {
+                    playerId = PLAYER_ID_IN_URL_REGEX.find(jsUrl)?.groupValues?.getOrNull(1)
+                }
+            }
+            if (loggedIn == null) {
+                val li = obj["LOGGED_IN"]?.jsonPrimitive?.contentOrNull
+                if (li != null) {
+                    loggedIn = li.equals("true", ignoreCase = true)
+                }
+            }
+        }
+
+        if (playerId == null) {
+            playerId = PLAYER_ID_IN_URL_REGEX.find(html)?.groupValues?.getOrNull(1)
+        }
+        val (parsedDelegated, parsedUser) = parseDataSyncId(dataSyncId)
+        val finalDelegated = delegatedSessionId ?: parsedDelegated
+        val finalUser = userSessionId ?: parsedUser
+
+        if (visitorData == null && dataSyncId == null && clientVersion == null && sts == null && playerId == null && loggedIn == null) {
+            return null
+        }
+        return YouTubePageConfig(
+            visitorData = visitorData,
+            dataSyncId = dataSyncId,
+            delegatedSessionId = finalDelegated,
+            userSessionId = finalUser,
+            sessionIndex = sessionIndex,
+            clientVersion = clientVersion,
+            sts = sts,
+            playerId = playerId,
+            loggedIn = loggedIn
+        )
+    }
+
     fun buildSapisidHash(
         sapisid: String,
         origin: String = YOUTUBE_ORIGIN,
-        timestampSec: Long = System.currentTimeMillis() / 1000L
+        timestampSec: Long = System.currentTimeMillis() / 1000L,
+        userSessionId: String? = null
     ): String {
+        val hashInput = if (!userSessionId.isNullOrBlank()) {
+            "$userSessionId $timestampSec $sapisid $origin"
+        } else {
+            "$timestampSec $sapisid $origin"
+        }
         val digest = MessageDigest.getInstance("SHA-1")
-            .digest("$timestampSec $sapisid $origin".toByteArray(Charsets.UTF_8))
+            .digest(hashInput.toByteArray(Charsets.UTF_8))
         val hex = digest.joinToString("") { "%02x".format(it) }
-        return "${timestampSec}_$hex"
+        return if (!userSessionId.isNullOrBlank()) {
+            "${timestampSec}_${hex}_u"
+        } else {
+            "${timestampSec}_$hex"
+        }
     }
 
     fun buildFullAuthHeader(
         cookieHeader: String,
         fallbackSapisid: String,
         origin: String = YOUTUBE_ORIGIN,
-        timestampSec: Long = System.currentTimeMillis() / 1000L
+        timestampSec: Long = System.currentTimeMillis() / 1000L,
+        userSessionId: String? = null
     ): String {
         val parts = mutableListOf<String>()
-        val sapisid = extractCookieValue(cookieHeader, "SAPISID") ?: fallbackSapisid
+        val sapisid = extractCookieValue(cookieHeader, "SAPISID")
+            ?: extractCookieValue(cookieHeader, "__Secure-3PAPISID")
+            ?: fallbackSapisid
         if (sapisid.isNotBlank()) {
-            parts += "SAPISIDHASH ${buildSapisidHash(sapisid, origin, timestampSec)}"
+            parts += "SAPISIDHASH ${buildSapisidHash(sapisid, origin, timestampSec, userSessionId)}"
         }
         val p1 = extractCookieValue(cookieHeader, "__Secure-1PAPISID")
         if (!p1.isNullOrBlank()) {
-            parts += "SAPISID1PHASH ${buildSapisidHash(p1, origin, timestampSec)}"
+            parts += "SAPISID1PHASH ${buildSapisidHash(p1, origin, timestampSec, userSessionId)}"
         }
         val p3 = extractCookieValue(cookieHeader, "__Secure-3PAPISID") ?: sapisid
         if (p3.isNotBlank()) {
-            parts += "SAPISID3PHASH ${buildSapisidHash(p3, origin, timestampSec)}"
+            parts += "SAPISID3PHASH ${buildSapisidHash(p3, origin, timestampSec, userSessionId)}"
         }
         return parts.joinToString(" ")
     }
@@ -231,3 +334,16 @@ object YouTubeAuthHelper {
             l.contains("not a bot")
     }
 }
+
+data class YouTubePageConfig(
+    val visitorData: String? = null,
+    val dataSyncId: String? = null,
+    val delegatedSessionId: String? = null,
+    val userSessionId: String? = null,
+    val sessionIndex: Int? = null,
+    val clientVersion: String? = null,
+    val sts: Int? = null,
+    val playerId: String? = null,
+    val loggedIn: Boolean? = null,
+    val fetchedAtMs: Long = System.currentTimeMillis()
+)

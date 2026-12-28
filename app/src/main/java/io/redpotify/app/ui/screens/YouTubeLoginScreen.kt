@@ -143,6 +143,19 @@ fun YouTubeLoginScreen(
             )
             container.audioExtractor.clearStreamCache()
             container.audioExtractor.resetClientMemory()
+            // Stop the login WebView and clear its cookie jar so it cannot continue rotating
+            // or invalidating the captured YouTube session in the background.
+            runCatching {
+                webViewRef?.apply {
+                    stopLoading()
+                    loadUrl("about:blank")
+                    onPause()
+                    destroy()
+                }
+                webViewRef = null
+                val cm = CookieManager.getInstance()
+                cm.removeAllCookies { cm.flush() }
+            }
             busy = false
             onSignedIn()
         }

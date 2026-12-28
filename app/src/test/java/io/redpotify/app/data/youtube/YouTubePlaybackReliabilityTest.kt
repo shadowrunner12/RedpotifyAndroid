@@ -125,10 +125,13 @@ class YouTubePlaybackReliabilityTest {
     @Test
     fun `lastWorkingClient is tried first on subsequent InnerTube resolves`() = runBlocking {
         val seenClientIds = Collections.synchronizedList(mutableListOf<String>())
-        val streamUrl = server.url("/videoplayback?c=IOS").toString()
+        val streamUrl = server.url("/videoplayback?c=VISIONOS").toString()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.path.orEmpty()
+                if (path.startsWith("/watch")) {
+                    return MockResponse().setResponseCode(200).setBody("<html></html>")
+                }
                 if (path.startsWith("/youtubei/v1/visitor_id")) {
                     return MockResponse().setResponseCode(200)
                         .setBody("""{"responseContext":{"visitorData":"vis-test"}}""")
@@ -136,7 +139,7 @@ class YouTubePlaybackReliabilityTest {
                 if (path.startsWith("/youtubei/v1/player")) {
                     val clientId = request.getHeader("X-Youtube-Client-Name").orEmpty()
                     seenClientIds.add(clientId)
-                    return if (clientId == "5") { // IOS
+                    return if (clientId == "101") { // VISIONOS
                         MockResponse().setResponseCode(200).setBody(
                             """
                             {
@@ -172,13 +175,13 @@ class YouTubePlaybackReliabilityTest {
 
         val first = extractor.resolveAudioStreams("dQw4w9WgXcQ", forceRefresh = true)
         assertTrue(first.isSuccess)
-        assertEquals("ios", extractor.lastWorkingClient)
-        assertTrue("First resolve should try other clients before IOS", seenClientIds.first() != "5")
+        assertEquals("visionos", extractor.lastWorkingClient)
+        assertEquals("First resolve should try tv_samsung (7) before visionos (101)", "7", seenClientIds.first())
 
         seenClientIds.clear()
         val second = extractor.resolveAudioStreams("abcdefghijk", forceRefresh = true)
         assertTrue(second.isSuccess)
-        assertEquals("Second resolve must try lastWorkingClient (IOS=5) first", "5", seenClientIds.first())
+        assertEquals("Second resolve must try lastWorkingClient (visionos=101) first", "101", seenClientIds.first())
     }
 
     @Test
@@ -348,8 +351,9 @@ class YouTubePlaybackReliabilityTest {
     }
 
     @Test
-    fun `signed in resolve tries cookie clients first and does not blame cookies for anonymous LOGIN_REQUIRED`() = runBlocking {
+    fun `signed in resolve sends ytcfg headers and tries tv_downgraded first without blaming cookies for anon LOGIN_REQUIRED`() = runBlocking {
         val seenClientIds = Collections.synchronizedList(mutableListOf<String>())
+        val recordedTvHeaders = Collections.synchronizedList(mutableListOf<RecordedRequest>())
         val session = io.redpotify.app.core.security.YouTubeSession(
             cookieHeader = "SID=sid_val; SAPISID=sap_val; __Secure-3PSID=s3_val",
             sapisid = "sap_val"
@@ -357,17 +361,25 @@ class YouTubePlaybackReliabilityTest {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val p = request.path.orEmpty()
+                if (p.startsWith("/watch")) {
+                    return MockResponse().setResponseCode(200).setBody(
+                        """
+                        <html><script>ytcfg.set({"VISITOR_DATA":"vis_from_cfg","DATASYNC_ID":"delegated_123||user_456","SESSION_INDEX":2,"INNERTUBE_CLIENT_VERSION":"2.20260901.00.00","STS":20802001,"PLAYER_JS_URL":"/s/player/e03ac44d/player_es6_tcl.vflset/en_US/base.js","LOGGED_IN":true});</script></html>
+                        """.trimIndent()
+                    )
+                }
                 if (p.startsWith("/youtubei/v1/visitor_id")) {
                     return MockResponse().setResponseCode(200).setBody("""{"responseContext":{"visitorData":"v"}}""")
                 }
                 if (p.startsWith("/youtubei/v1/player")) {
                     val clientId = request.getHeader("X-Youtube-Client-Name").orEmpty()
                     seenClientIds.add(clientId)
-                    return if (clientId in setOf("7", "1")) {
-                        // Cookie-authenticated clients fail with HTTP 403 (NOT LOGIN_REQUIRED)
+                    if (clientId == "7" && request.getHeader("Cookie") != null) {
+                        recordedTvHeaders.add(request)
+                    }
+                    return if (request.getHeader("Cookie") != null) {
                         MockResponse().setResponseCode(403)
                     } else {
-                        // Anonymous clients return LOGIN_REQUIRED
                         MockResponse().setResponseCode(200).setBody(
                             """{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you're not a bot"}}"""
                         )
@@ -389,26 +401,36 @@ class YouTubePlaybackReliabilityTest {
         val res = extractor.resolveAudioStreams("dQw4w9WgXcQ", forceRefresh = true, totalBudgetMs = 8_000L)
         assertTrue(res.isFailure)
         val msg = res.exceptionOrNull()?.message.orEmpty()
-        assertEquals("tv_auth (clientId=7) must be tried first when signed in", "7", seenClientIds.first())
-        assertEquals("web_safari_auth (clientId=1) must be tried second when signed in", "1", seenClientIds[1])
+        assertEquals("tv_downgraded (clientId=7) must be tried first when signed in", "7", seenClientIds.first())
+        assertEquals("web_safari (clientId=1) must be tried second when signed in", "1", seenClientIds[1])
+        assertEquals("mweb (clientId=2) must be tried third when signed in", "2", seenClientIds[2])
         assertFalse("Must NOT blame saved cookies for anonymous LOGIN_REQUIRED: $msg", msg.contains("rejected the saved cookies"))
-        assertTrue("Error should include attempt summary: $msg", msg.contains("tv_auth: HTTP 403"))
+        assertTrue("Error should include tv_downgraded attempt: $msg", msg.contains("tv_downgraded: HTTP 403"))
+
+        val tvReq = recordedTvHeaders.first()
+        assertEquals("vis_from_cfg", tvReq.getHeader("X-Goog-Visitor-Id"))
+        assertEquals("delegated_123", tvReq.getHeader("X-Goog-PageId"))
+        assertEquals("2", tvReq.getHeader("X-Goog-AuthUser"))
+        assertEquals("true", tvReq.getHeader("X-Youtube-Bootstrap-Logged-In"))
+        assertTrue(tvReq.getHeader("Authorization").orEmpty().contains("_u"))
+        assertTrue(tvReq.body.readUtf8().contains("\"signatureTimestamp\":20802001"))
     }
 
     @Test
-    fun `signed in resolve reports cookie rejection only when cookie client returns LOGIN_REQUIRED`() = runBlocking {
+    fun `signed in resolve reports cookie rejection when cookie client returns loggedOut true`() = runBlocking {
         val session = io.redpotify.app.core.security.YouTubeSession(
             cookieHeader = "SID=sid_val; SAPISID=sap_val",
             sapisid = "sap_val"
         )
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                return if (request.path.orEmpty().startsWith("/youtubei/v1/player")) {
-                    MockResponse().setResponseCode(200).setBody(
-                        """{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Please sign in"}}"""
+                val p = request.path.orEmpty()
+                return when {
+                    p.startsWith("/watch") -> MockResponse().setResponseCode(200).setBody("<html></html>")
+                    p.startsWith("/youtubei/v1/player") -> MockResponse().setResponseCode(200).setBody(
+                        """{"responseContext":{"mainAppWebResponseContext":{"loggedOut":true}},"playabilityStatus":{"status":"UNPLAYABLE","reason":"Reload"}}"""
                     )
-                } else {
-                    MockResponse().setResponseCode(200).setBody("""{"responseContext":{"visitorData":"v"}}""")
+                    else -> MockResponse().setResponseCode(200).setBody("""{"responseContext":{"visitorData":"v"}}""")
                 }
             }
         }
@@ -425,17 +447,80 @@ class YouTubePlaybackReliabilityTest {
         val res = extractor.resolveAudioStreams("dQw4w9WgXcQ", forceRefresh = true, totalBudgetMs = 6_000L)
         assertTrue(res.isFailure)
         val msg = res.exceptionOrNull()?.message.orEmpty()
-        assertTrue("Expected cookie rejection message, got: $msg", msg.contains("rejected the saved cookies"))
+        assertTrue("Expected cookie rejection when loggedOut=true, got: $msg", msg.contains("rejected the saved cookies"))
+        assertTrue("Expected li=0 in summary, got: $msg", msg.contains("li=0"))
     }
 
     @Test
-    fun `buildFullAuthHeader includes SAPISID3PHASH fallback matching RedTube`() {
-        val auth = YouTubeAuthHelper.buildFullAuthHeader(
+    fun `extractYtCfg and buildFullAuthHeader parse ytcfg and sign user_session_id with _u`() {
+        val html = """
+            <script>ytcfg.set({"VISITOR_DATA":"vis123","DATASYNC_ID":"page99||user77","SESSION_INDEX":1,"INNERTUBE_CLIENT_VERSION":"2.20260708.00.00","STS":20802001,"jsUrl":"/s/player/abcd1234/player_es6_tcl.vflset/en_US/base.js","LOGGED_IN":true});</script>
+        """.trimIndent()
+        val cfg = YouTubeAuthHelper.extractYtCfg(html)
+        assertNotNull(cfg)
+        assertEquals("vis123", cfg!!.visitorData)
+        assertEquals("page99||user77", cfg.dataSyncId)
+        assertEquals("page99", cfg.delegatedSessionId)
+        assertEquals("user77", cfg.userSessionId)
+        assertEquals(1, cfg.sessionIndex)
+        assertEquals(20802001, cfg.sts)
+        assertEquals("abcd1234", cfg.playerId)
+        assertEquals(true, cfg.loggedIn)
+
+        val authWithUser = YouTubeAuthHelper.buildFullAuthHeader(
             cookieHeader = "SID=sid_val; SAPISID=sap_only",
             fallbackSapisid = "sap_only",
-            timestampSec = 1700000000L
+            timestampSec = 1700000000L,
+            userSessionId = "user77"
         )
-        assertTrue(auth.contains("SAPISIDHASH 1700000000_"))
-        assertTrue(auth.contains("SAPISID3PHASH 1700000000_"))
+        assertTrue(authWithUser.contains("SAPISIDHASH 1700000000_"))
+        assertTrue(authWithUser.contains("_u"))
+        assertTrue(authWithUser.contains("SAPISID3PHASH 1700000000_"))
+    }
+
+    @Test
+    fun `PoTokenJsUtil encodes and decodes integrity token and Uint8Array poToken`() {
+        val (u8, ttl) = io.redpotify.app.data.youtube.potoken.PoTokenJsUtil.parseIntegrityTokenData("""["AQID", 7200]""")
+        assertEquals("new Uint8Array([1,2,3])", u8)
+        assertEquals(7200L, ttl)
+        assertEquals("new Uint8Array([97,98,99])", io.redpotify.app.data.youtube.potoken.PoTokenJsUtil.stringToU8("abc"))
+        assertEquals("YWJj", io.redpotify.app.data.youtube.potoken.PoTokenJsUtil.u8ToBase64("97,98,99"))
+    }
+
+    @Test
+    fun `probeHlsChainCancellable forwards cookies and visitorData and registers cookies for ExoPlayer`() = runBlocking {
+        val masterUrl = server.url("/master.m3u8").toString()
+        val variantUrl = server.url("/variant.m3u8").toString()
+        val chunkUrl = server.url("/videoplayback/id/abc/seg.ts").toString()
+        val recorded = Collections.synchronizedList(mutableListOf<RecordedRequest>())
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                recorded.add(request)
+                return when (request.path) {
+                    "/master.m3u8" -> MockResponse().setResponseCode(200).setBody("#EXTM3U\n$variantUrl\n")
+                    "/variant.m3u8" -> MockResponse().setResponseCode(200).setBody("#EXTM3U\n$chunkUrl\n")
+                    "/videoplayback/id/abc/seg.ts" -> MockResponse().setResponseCode(200).addHeader("Content-Type", "audio/mp4").setBody("ok")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val ok = YouTubePlaybackHttp.probeHlsChainCancellable(
+            base = OkHttpClient.Builder().build(),
+            hlsUrl = masterUrl,
+            userAgent = "SafariTestUA",
+            isGapis = false,
+            cookieHeader = "SID=abc; SOCS=CAI",
+            visitorData = "vis_hls"
+        )
+        assertTrue(ok)
+        assertEquals(3, recorded.size)
+        recorded.forEach { r ->
+            assertEquals("SID=abc; SOCS=CAI", r.getHeader("Cookie"))
+            assertEquals("vis_hls", r.getHeader("X-Goog-Visitor-Id"))
+            assertEquals("SafariTestUA", r.getHeader("User-Agent"))
+        }
+        assertEquals("SID=abc; SOCS=CAI", YouTubePlaybackHttp.resolveStreamCookies(chunkUrl))
     }
 }

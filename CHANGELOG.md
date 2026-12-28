@@ -2,6 +2,9 @@
 
 All notable changes to Redpotify for Android are documented here.
 
+## [1.1.6] - 2026-12-28
+- Align YouTube extraction with latest yt-dlp and NewPipe BotGuard PO Token: add ytcfg extraction (visitorData, dataSyncId, delegatedSessionId, userSessionId, sessionIndex, STS, playerId, loggedIn), sign SAPISIDHASH with userSessionId (_u), support 8-digit TCL STS (001 suffix) for tv_downgraded, add hidden WebView BotGuard PoTokenProvider (bound to dataSyncId when signed in and registered with NewPipeExtractor v0.27.2), align anonymous clients to tv_samsung & visionos, forward identical cookies/UA/visitorData across player, HLS probe & ExoPlayer, check logged_in=0 before blaming cookies, and destroy/clear login WebView after cookie capture.
+
 ## [1.1.5] - 2026-12-28
 - Fix false YouTube cookie rejection after re-login: try cookie-authenticated clients (tv_auth, web_safari_auth) first when signed in, only blame saved cookies when a cookie-authenticated client actually returns LOGIN_REQUIRED, include full per-client attempt summary in playback errors, sync WEB/VISIONOS versions & SAPISID3PHASH with RedTube, prevent WebView login from immediately re-capturing stale cookies, and add Clear button in YouTube WebView login.
 
