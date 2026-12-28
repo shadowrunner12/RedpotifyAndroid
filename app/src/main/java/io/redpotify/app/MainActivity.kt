@@ -339,12 +339,7 @@ fun RedpotifyRootShell(
                                 onOpenAlbum = { route = DetailRoute.Album(it) },
                                 onOpenArtist = { route = DetailRoute.Artist(it) }
                             )
-                            1 -> DiscoverScreen(
-                                container = container,
-                                onOpenLogin = { route = DetailRoute.Login },
-                                onOpenGenre = { route = DetailRoute.Genre(it) }
-                            )
-                            2 -> SearchScreen(
+                            1 -> SearchScreen(
                                 container = container,
                                 onOpenLogin = { route = DetailRoute.Login },
                                 onOpenGenre = { route = DetailRoute.Genre(it) },
@@ -370,8 +365,8 @@ fun RedpotifyRootShell(
             }
         }
 
-        // Persistent Bottom Dock: MiniPlayer stays visible on EVERY detail screen (playlists, albums, artists, genres)
-        // and stacks cleanly above our modern gradient RedpotifyBottomBar on the 4 main tabs!
+        // Flush Bottom Dock: ZERO gap between MiniPlayerBar and RedpotifyBottomBar on main tabs,
+        // and ZERO gap between MiniPlayerBar and screen bottom on detail screens!
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -386,17 +381,14 @@ fun RedpotifyRootShell(
                     container = container,
                     onOpenFullPlayer = { container.playerController.setFullPlayerOpen(true) },
                     onOpenYouTubeLogin = openYouTubeLogin,
-                    modifier = if (route != DetailRoute.None) {
-                        Modifier.navigationBarsPadding().padding(bottom = 4.dp)
-                    } else {
-                        Modifier
-                    }
+                    dockedToBottom = (route != DetailRoute.None)
                 )
             }
             if (route == DetailRoute.None && !playerState.isFullPlayerOpen) {
                 RedpotifyBottomBar(
                     selectedTab = selectedTab,
-                    onSelectTab = { selectedTab = it }
+                    onSelectTab = { selectedTab = it },
+                    showTopDivider = !showMiniPlayer
                 )
             }
         }

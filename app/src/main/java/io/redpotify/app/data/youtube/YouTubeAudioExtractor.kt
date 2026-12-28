@@ -481,9 +481,14 @@ class YouTubeAudioExtractor(
                     .header("Origin", ORIGIN)
                     .header("Referer", "$ORIGIN/watch?v=$videoId")
                     .header("Cookie", cookie)
-                    .header("Authorization", YouTubeAuthHelper.buildFullAuthHeader(ytSession.cookieHeader, ytSession.sapisid))
                     .header("X-Origin", ORIGIN)
                     .header("X-Goog-AuthUser", "0")
+                if (ytSession.sapisid.isNotBlank()) {
+                    reqBuilder.header(
+                        "Authorization",
+                        YouTubeAuthHelper.buildFullAuthHeader(ytSession.cookieHeader, ytSession.sapisid)
+                    )
+                }
             }
 
             val rawBody = runCatching {

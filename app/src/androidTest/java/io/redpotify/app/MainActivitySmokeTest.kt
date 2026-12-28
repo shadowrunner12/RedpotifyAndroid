@@ -18,9 +18,9 @@ class MainActivitySmokeTest {
     @Test
     fun launchesAndNavigatesBetweenTabsAndSettings() {
         composeRule.onNodeWithTag("tab_home").assertIsDisplayed()
-        composeRule.onNodeWithTag("tab_discover").assertIsDisplayed().performClick()
         composeRule.onNodeWithTag("tab_search").assertIsDisplayed().performClick()
         composeRule.onNodeWithTag("tab_library").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("tab_home").assertIsDisplayed().performClick()
         composeRule.onNodeWithTag("btn_settings").assertIsDisplayed().performClick()
         composeRule.waitForIdle()
     }

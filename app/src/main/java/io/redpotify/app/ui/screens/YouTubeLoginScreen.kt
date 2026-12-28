@@ -5,6 +5,8 @@ import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Cookie
+import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material3.Button
@@ -33,6 +36,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -47,6 +51,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -72,6 +77,7 @@ fun YouTubeLoginScreen(
     onSignedIn: () -> Unit,
     onBack: () -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var useManualCookies by remember { mutableStateOf(false) }
     var rawCookiesInput by remember { mutableStateOf("") }
@@ -111,7 +117,11 @@ fun YouTubeLoginScreen(
         scope.launch {
             busy = true
             errorMsg = null
-            val profile = container.audioExtractor.fetchYouTubeAccountProfile(cookieHeader, sapisid)
+            val profile = if (sapisid.isNotBlank()) {
+                container.audioExtractor.fetchYouTubeAccountProfile(cookieHeader, sapisid)
+            } else {
+                null
+            }
             container.youtubeSessionStore.saveSession(
                 YouTubeSession(
                     cookieHeader = cookieHeader,
@@ -123,6 +133,23 @@ fun YouTubeLoginScreen(
             container.audioExtractor.clearStreamCache()
             busy = false
             onSignedIn()
+        }
+    }
+
+    val filePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+        }.onSuccess { text ->
+            rawCookiesInput = text
+            val parsed = YouTubeAuthHelper.parseCookieInput(text)
+            parsed
+                .onSuccess { persistYouTubeCookies(it.cookieHeader, it.sapisid) }
+                .onFailure { errorMsg = it.message ?: "Invalid cookies.txt file" }
+        }.onFailure { err ->
+            errorMsg = err.message ?: "Could not read selected file"
         }
     }
 
@@ -228,7 +255,7 @@ fun YouTubeLoginScreen(
                             }
                             Text(
                                 "Fixes YouTube's \"Sign in to confirm you're not a bot\" error on VPN IPs. " +
-                                    "Paste a Cookie header (`SAPISID=...; SID=...`), Netscape `cookies.txt`, or Cookie-Editor JSON from youtube.com. " +
+                                    "Import your Netscape `cookies.txt` file directly (e.g. from Get cookies.txt LOCALLY) or paste cookies below. " +
                                     "Stored locally with Android Keystore AES-256-GCM encryption.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -236,11 +263,22 @@ fun YouTubeLoginScreen(
                         }
                     }
 
+                    OutlinedButton(
+                        enabled = !busy,
+                        onClick = { filePicker.launch(arrayOf("text/plain", "text/*", "application/json", "*/*")) },
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.size(8.dp))
+                        Text("Import cookies.txt File")
+                    }
+
                     OutlinedTextField(
                         value = rawCookiesInput,
                         onValueChange = { rawCookiesInput = it },
-                        label = { Text("YouTube Cookies (header / cookies.txt / JSON)") },
-                        placeholder = { Text("SAPISID=...; __Secure-3PAPISID=...; SID=...") },
+                        label = { Text("YouTube Cookies (Netscape cookies.txt / header / JSON)") },
+                        placeholder = { Text("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t...") },
                         minLines = 5,
                         maxLines = 10,
                         modifier = Modifier.fillMaxWidth()
@@ -254,6 +292,7 @@ fun YouTubeLoginScreen(
                                 .onSuccess { persistYouTubeCookies(it.cookieHeader, it.sapisid) }
                                 .onFailure { errorMsg = it.message ?: "Invalid cookies" }
                         },
+                        shape = RoundedCornerShape(50),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         if (busy) {

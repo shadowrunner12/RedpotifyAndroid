@@ -164,12 +164,14 @@ class RedpotifyRepository(
     suspend fun refreshHomeFeed(rotationSeed: Int = 0): Result<List<HomeSection>> {
         val session = requireValidSession().getOrElse { return Result.failure(it) }
         val localRecent = withContext(Dispatchers.IO) {
-            db.playHistoryDao().getRecent(20).mapNotNull {
-                runCatching { json.decodeFromString<SpotifyTrack>(it.payloadJson) }.getOrNull()
-            }
+            runCatching {
+                db.playHistoryDao().getRecent(20).mapNotNull {
+                    runCatching { json.decodeFromString<SpotifyTrack>(it.payloadJson) }.getOrNull()
+                }
+            }.getOrDefault(emptyList())
         }
         val localTopArtists = withContext(Dispatchers.IO) {
-            db.playHistoryDao().topArtists(12).map { it.primaryArtist }
+            runCatching { db.playHistoryDao().topArtists(12).map { it.primaryArtist } }.getOrDefault(emptyList())
         }
         val sections = apiClient.fetchHomeFeed(
             token = session.accessToken,
@@ -183,13 +185,15 @@ class RedpotifyRepository(
 
         if (sections.isNotEmpty()) {
             withContext(Dispatchers.IO) {
-                db.homeCacheDao().upsert(
-                    CachedHomeEntity(
-                        id = 1,
-                        payloadJson = json.encodeToString(sections),
-                        updatedAtMs = System.currentTimeMillis()
+                runCatching {
+                    db.homeCacheDao().upsert(
+                        CachedHomeEntity(
+                            id = 1,
+                            payloadJson = json.encodeToString(sections),
+                            updatedAtMs = System.currentTimeMillis()
+                        )
                     )
-                )
+                }
             }
         }
         return Result.success(sections)

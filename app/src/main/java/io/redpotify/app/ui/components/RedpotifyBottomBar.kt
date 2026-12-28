@@ -18,11 +18,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.LibraryMusic
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Search
@@ -36,7 +34,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
@@ -60,20 +57,19 @@ private data class NavTabSpec(
 
 private val NAV_TABS = listOf(
     NavTabSpec(0, R.string.nav_home, Icons.Rounded.Home, Icons.Outlined.Home, "tab_home"),
-    NavTabSpec(1, R.string.nav_discover, Icons.Rounded.Explore, Icons.Outlined.Explore, "tab_discover"),
-    NavTabSpec(2, R.string.nav_search, Icons.Rounded.Search, Icons.Outlined.Search, "tab_search"),
-    NavTabSpec(3, R.string.nav_library, Icons.Rounded.LibraryMusic, Icons.Outlined.LibraryMusic, "tab_library")
+    NavTabSpec(1, R.string.nav_search, Icons.Rounded.Search, Icons.Outlined.Search, "tab_search"),
+    NavTabSpec(2, R.string.nav_library, Icons.Rounded.LibraryMusic, Icons.Outlined.LibraryMusic, "tab_library")
 )
 
 /**
- * Modern Spotify-inspired gradient bottom navigation bar.
- * Replaces stock Material 3 pill chrome with a sleek compact bar featuring
- * filled/outlined icon transitions and a crisp Redpotify Crimson active indicator.
+ * Modern Spotify-inspired solid bottom navigation bar with 3 tabs (Home, Search, Library).
+ * Designed to dock flush beneath MiniPlayerBar with zero vertical gap.
  */
 @Composable
 fun RedpotifyBottomBar(
     selectedTab: Int,
     onSelectTab: (Int) -> Unit,
+    showTopDivider: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val bg = MaterialTheme.colorScheme.background
@@ -83,26 +79,22 @@ fun RedpotifyBottomBar(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(
-                Brush.verticalGradient(
-                    0.0f to bg.copy(alpha = 0.90f),
-                    0.35f to bg.copy(alpha = 0.98f),
-                    1.0f to bg
-                )
-            )
+            .background(bg)
             .navigationBarsPadding()
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(0.5.dp)
-                .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
-        )
+        if (showTopDivider) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.5.dp)
+                    .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+            )
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(60.dp)
-                .padding(horizontal = 6.dp),
+                .height(58.dp)
+                .padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceAround
         ) {
@@ -129,7 +121,7 @@ fun RedpotifyBottomBar(
                             role = Role.Tab,
                             onClick = { onSelectTab(tab.index) }
                         )
-                        .padding(vertical = 6.dp),
+                        .padding(vertical = 5.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center
                 ) {
@@ -145,7 +137,7 @@ fun RedpotifyBottomBar(
                     Text(
                         text = stringResource(tab.labelRes),
                         color = tint,
-                        fontSize = 10.5.sp,
+                        fontSize = 11.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -153,7 +145,7 @@ fun RedpotifyBottomBar(
                     Spacer(Modifier.height(2.dp))
                     Box(
                         modifier = Modifier
-                            .size(width = if (selected) 16.dp else 0.dp, height = 2.5.dp)
+                            .size(width = if (selected) 18.dp else 0.dp, height = 2.5.dp)
                             .clip(CircleShape)
                             .background(if (selected) RedpotifyCrimson else Color.Transparent)
                     )

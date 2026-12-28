@@ -2,6 +2,9 @@
 
 All notable changes to Redpotify for Android are documented here.
 
+## [1.1.1] - 2026-12-28
+- Fix Home pull-to-refresh crash, remove duplicate Discover tab (keep all 18 genres inside Search), fix Netscape cookies.txt parser (BOM/CRLF/spaces + direct file import), and remove gap below MiniPlayer bar
+
 ## [1.1.0] - 2026-12-27
 - YouTube WebView/cookie sign-in & multi-client playback fix, Room v3 library/playlist caching, 10-14 Home shelves, Discover genres tab, Spotify-grade UI redesign (modern bottom bar, persistent MiniPlayer, 100% opaque FullPlayer, fixed Settings layout)
 

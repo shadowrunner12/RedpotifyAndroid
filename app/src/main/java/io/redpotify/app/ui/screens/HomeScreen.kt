@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Favorite
@@ -28,6 +29,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -46,6 +49,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.redpotify.app.AppContainer
@@ -62,6 +67,8 @@ import io.redpotify.app.ui.components.SkeletonShelfPlaceholder
 import io.redpotify.app.ui.components.StateMessageCard
 import io.redpotify.app.ui.theme.BidiText
 import io.redpotify.app.ui.theme.RedpotifyCrimson
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.time.LocalTime
 
@@ -90,39 +97,59 @@ fun HomeScreen(
     var refreshing by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var rotationSeed by rememberSaveable { mutableIntStateOf(0) }
+    var activeRefreshJob by remember { mutableStateOf<Job?>(null) }
+    val pullState = rememberPullToRefreshState()
 
     fun refresh(isPull: Boolean) {
         if (session == null) return
-        scope.launch {
+        if (isPull && refreshing) return
+        activeRefreshJob?.cancel()
+        val nextSeed = if (isPull) {
+            rotationSeed = (rotationSeed + 1) and 0x7FFFFFFF
+            rotationSeed
+        } else {
+            rotationSeed
+        }
+        activeRefreshJob = scope.launch {
             if (isPull) {
                 refreshing = true
-                rotationSeed++
             } else {
                 loading = sections.isEmpty()
             }
             errorMsg = null
-            container.repository.refreshHomeFeed(rotationSeed = rotationSeed)
-                .onSuccess { fresh -> sections = fresh }
-                .onFailure { err -> errorMsg = err.message ?: "Failed to refresh Home" }
-            loading = false
-            refreshing = false
+            try {
+                container.repository.refreshHomeFeed(rotationSeed = nextSeed)
+                    .onSuccess { fresh ->
+                        if (fresh.isNotEmpty()) sections = fresh
+                    }
+                    .onFailure { err ->
+                        errorMsg = err.message ?: "Failed to refresh Home"
+                    }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                errorMsg = t.message ?: "Failed to refresh Home"
+            } finally {
+                loading = false
+                refreshing = false
+            }
         }
     }
 
-    // Instant offline start from Room cache, then live refresh in background
-    LaunchedEffect(session?.accessToken) {
-        val cachedHome = container.repository.loadCachedHome()
+    // Instant offline start from Room cache, then live refresh in background (keyed on userId, not rotating token)
+    LaunchedEffect(session?.userId, session != null) {
+        val cachedHome = runCatching { container.repository.loadCachedHome() }.getOrDefault(emptyList())
         if (cachedHome.isNotEmpty() && sections.isEmpty()) {
             sections = cachedHome
         }
-        val cachedPls = container.repository.loadCachedPlaylists()
+        val cachedPls = runCatching { container.repository.loadCachedPlaylists() }.getOrDefault(emptyList())
         if (cachedPls.isNotEmpty()) {
             cachedPlaylists = cachedPls
         }
         if (session != null) {
             refresh(isPull = false)
             if (cachedPls.isEmpty()) {
-                container.repository.fetchUserPlaylists().onSuccess { cachedPlaylists = it }
+                runCatching { container.repository.fetchUserPlaylists().onSuccess { cachedPlaylists = it } }
             }
         }
     }
@@ -164,13 +191,25 @@ fun HomeScreen(
     PullToRefreshBox(
         isRefreshing = refreshing,
         onRefresh = { refresh(isPull = true) },
-        modifier = Modifier.fillMaxSize()
+        state = pullState,
+        indicator = {
+            PullToRefreshDefaults.Indicator(
+                state = pullState,
+                isRefreshing = refreshing,
+                modifier = Modifier.align(Alignment.TopCenter),
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                color = RedpotifyCrimson
+            )
+        },
+        modifier = Modifier
+            .fillMaxSize()
+            .semantics { testTag = "home_pull_refresh" }
     ) {
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Brush.verticalGradient(0.0f to ambientTop, 0.24f to bg, 1.0f to bg)),
-            contentPadding = PaddingValues(bottom = 152.dp),
+            contentPadding = PaddingValues(bottom = 148.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp)
         ) {
             // Greeting + Spotify-style Pill Filter Chips
@@ -328,7 +367,7 @@ fun HomeScreen(
             if (loading && filteredSections.isEmpty()) {
                 item { SkeletonShelfPlaceholder(shelves = 3) }
             } else {
-                items(filteredSections, key = { it.title }) { section ->
+                itemsIndexed(filteredSections, key = { idx, sec -> "sec_${idx}_${sec.title}" }) { secIdx, section ->
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Column(Modifier.padding(horizontal = 16.dp)) {
                             section.eyebrow?.let { eye ->
@@ -348,7 +387,7 @@ fun HomeScreen(
                             contentPadding = PaddingValues(horizontal = 12.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            items(section.items, key = { "${section.title}_${it.kind}_${it.id}" }) { card ->
+                            itemsIndexed(section.items, key = { idx, card -> "s${secIdx}_c${idx}_${card.kind}_${card.id}" }) { _, card ->
                                 MediaShelfCard(
                                     card = card,
                                     onClick = {

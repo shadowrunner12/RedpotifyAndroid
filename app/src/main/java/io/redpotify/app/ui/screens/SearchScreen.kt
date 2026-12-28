@@ -165,21 +165,54 @@ fun SearchScreen(
                 subtitle = errorMsg.orEmpty()
             )
             query.trim().length < 2 -> {
-                // Spotify-style Browse All genre grid when search box is empty
+                var selectedGroup by rememberSaveable { mutableStateOf("all") }
+                val groups = remember(isFa) {
+                    listOf(
+                        "all" to if (isFa) "همه" else "All",
+                        "genres" to if (isFa) "سبک‌ها" else "Genres",
+                        "moods" to if (isFa) "حال‌وهوا" else "Moods",
+                        "regional" to if (isFa) "منطقه‌ای" else "Regional"
+                    )
+                }
+                val filteredGenres = remember(selectedGroup) {
+                    if (selectedGroup == "all") DISCOVER_GENRES
+                    else DISCOVER_GENRES.filter { it.group == selectedGroup }
+                }
+
+                // Spotify-style Browse All genre & mood grid directly inside Search
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(top = 10.dp, bottom = 152.dp),
+                    contentPadding = PaddingValues(top = 8.dp, bottom = 148.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     item {
                         Text(
-                            text = if (isFa) "مرور سبک‌ها" else "Browse all",
+                            text = if (isFa) "مرور سبک‌ها و حال‌وهوا" else "Browse all",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(horizontal = 16.dp)
                         )
                     }
-                    items(DISCOVER_GENRES.take(10).chunked(2)) { pair ->
+                    item {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(groups, key = { it.first }) { (key, label) ->
+                                FilterChip(
+                                    selected = selectedGroup == key,
+                                    onClick = { selectedGroup = key },
+                                    label = { Text(label) },
+                                    shape = RoundedCornerShape(50),
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = RedpotifyCrimson,
+                                        selectedLabelColor = Color.White
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    items(filteredGenres.chunked(2)) { pair ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()

@@ -6,7 +6,7 @@ on:
       previous_tag:
         description: 'Previously published release tag to install first'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.1.0'
         type: string
   push:
     tags:
@@ -54,7 +54,7 @@ jobs:
 
       - name: Download previous published release APK
         env:
-          PREV_TAG: ${{ inputs.previous_tag || 'v1.0.0' }}
+          PREV_TAG: ${{ inputs.previous_tag || 'v1.1.0' }}
         run: |
           URL="https://github.com/shadowrunner12/RedpotifyAndroid/releases/download/${PREV_TAG}/Redpotify-${PREV_TAG}-universal.apk"
           echo "Downloading previous release: $URL"

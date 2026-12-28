@@ -165,14 +165,16 @@ fun rememberCoverAccentColor(coverUrl: String?, fallback: Color = Color(0xFF5610
 }
 
 /**
- * 100% opaque Spotify-style floating MiniPlayer bar.
- * Shown persistently across BOTH main tabs and detail screens (playlists, albums, artists, genres).
+ * 100% opaque Spotify-style flush MiniPlayer bar.
+ * Docks with zero vertical gap directly onto RedpotifyBottomBar on main tabs,
+ * and extends seamlessly into navigationBarsPadding() on detail screens.
  */
 @Composable
 fun MiniPlayerBar(
     container: AppContainer,
     onOpenFullPlayer: () -> Unit,
     onOpenYouTubeLogin: () -> Unit,
+    dockedToBottom: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -187,13 +189,13 @@ fun MiniPlayerBar(
     val progress = if (state.durationMs > 0L) (posMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f) else 0f
     var dragAccum by remember { mutableFloatStateOf(0f) }
     val needsYtAuth = YouTubeAuthHelper.isSignInRequiredError(state.errorMessage)
+    val barShape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp, bottomStart = 0.dp, bottomEnd = 0.dp)
 
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 4.dp)
-            .shadow(elevation = 10.dp, shape = RoundedCornerShape(12.dp), clip = false)
-            .clip(RoundedCornerShape(12.dp))
+            .shadow(elevation = 8.dp, shape = barShape, clip = false)
+            .clip(barShape)
             .clickable(onClick = onOpenFullPlayer)
             .pointerInput(track.id) {
                 detectHorizontalDragGestures(
@@ -207,13 +209,15 @@ fun MiniPlayerBar(
                 )
             },
         color = solidSurface,
-        shape = RoundedCornerShape(12.dp)
+        shape = barShape
     ) {
-        Column {
+        Column(
+            modifier = if (dockedToBottom) Modifier.navigationBarsPadding() else Modifier
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 8.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
+                    .padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -300,13 +304,10 @@ fun MiniPlayerBar(
                 progress = { progress },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp)
-                    .height(2.dp)
-                    .clip(RoundedCornerShape(1.dp)),
-                color = Color.White,
-                trackColor = Color.White.copy(alpha = 0.22f)
+                    .height(2.dp),
+                color = RedpotifyCrimson,
+                trackColor = Color.White.copy(alpha = 0.2f)
             )
-            Spacer(Modifier.height(2.dp))
         }
     }
 }

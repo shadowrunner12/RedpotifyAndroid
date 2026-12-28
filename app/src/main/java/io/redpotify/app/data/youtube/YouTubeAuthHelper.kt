@@ -16,13 +16,15 @@ data class ParsedYouTubeCookies(
 /**
  * YouTube cookie parser and SAPISIDHASH authenticator ported from RedTube.
  * Supports:
- * 1. Raw HTTP `Cookie:` headers (`SAPISID=...; SID=...; __Secure-3PAPISID=...`)
- * 2. Netscape / curl `cookies.txt` exports (tab-separated 7-column format)
- * 3. Browser extension JSON exports (Cookie-Editor array of `{name, value, domain}`)
+ * 1. Netscape / curl `cookies.txt` exports (including `Get cookies.txt LOCALLY` Chrome extension,
+ *    both tab-delimited AND space-delimited after mobile copy-paste, UTF-8 BOM, CRLF, `#HttpOnly_`)
+ * 2. Browser extension JSON exports (Cookie-Editor array of `{name, value, domain}`)
+ * 3. Raw HTTP `Cookie:` headers (`SAPISID=...; SID=...; __Secure-3PAPISID=...`)
  */
 object YouTubeAuthHelper {
     const val YOUTUBE_ORIGIN = "https://www.youtube.com"
-    private val ALLOWED_DOMAINS = listOf("youtube.com", "google.com")
+    private val ALLOWED_DOMAINS = listOf("youtube.com", "google.com", "youtu.be", "googlevideo.com")
+    private val WHITESPACE_REGEX = Regex("\\s+")
 
     private val AUTH_COOKIE_NAMES = setOf(
         "SAPISID",
@@ -54,20 +56,25 @@ object YouTubeAuthHelper {
     }
 
     /**
-     * Parses raw pasted cookie input (Netscape `cookies.txt`, JSON array, or `k=v; k2=v2` header)
-     * into a normalized HTTP `Cookie` header and extracts the SAPISID token.
+     * Parses raw cookie input (Netscape `cookies.txt`, JSON array, or `k=v; k2=v2` header)
+     * into a normalized HTTP `Cookie` header and extracts the SAPISID token if present.
      */
     fun parseCookieInput(rawInput: String): Result<ParsedYouTubeCookies> {
-        val trimmed = rawInput.trim()
-        if (trimmed.isEmpty()) {
-            return Result.failure(IllegalArgumentException("Please paste your YouTube cookies."))
+        val cleaned = rawInput
+            .replace("\uFEFF", "")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .trim()
+        if (cleaned.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Please paste your YouTube cookies or import a cookies.txt file."))
         }
 
-        val pairs = LinkedHashMap<String, String>()
+        val ytPairs = LinkedHashMap<String, String>()
+        val otherGooglePairs = LinkedHashMap<String, String>()
 
         when {
-            trimmed.startsWith("[") && trimmed.endsWith("]") -> {
-                val parsed = runCatching { Json.parseToJsonElement(trimmed) as? JsonArray }.getOrNull()
+            cleaned.startsWith("[") && cleaned.endsWith("]") -> {
+                val parsed = runCatching { Json.parseToJsonElement(cleaned) as? JsonArray }.getOrNull()
                     ?: return Result.failure(IllegalArgumentException("Invalid JSON cookie format."))
                 for (el in parsed) {
                     val obj = el as? JsonObject ?: continue
@@ -76,34 +83,40 @@ object YouTubeAuthHelper {
                     val name = obj["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                     val value = obj["value"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                     if (name.isNotEmpty() && value.isNotEmpty() && !name.contains("\n") && !value.contains("\n")) {
-                        pairs[name] = value
+                        if (domain.contains("youtube.com")) ytPairs[name] = value else otherGooglePairs[name] = value
                     }
                 }
             }
 
-            looksLikeNetscapeCookies(trimmed) -> {
-                for (rawLine in trimmed.lineSequence()) {
+            looksLikeNetscapeCookies(cleaned) -> {
+                for (rawLine in cleaned.lineSequence()) {
                     val line = rawLine.trim()
                     if (line.isEmpty()) continue
-                    if (line.startsWith("#") && !line.startsWith("#HttpOnly_")) continue
-                    val clean = line.removePrefix("#HttpOnly_")
-                    val cols = clean.split('\t')
+                    val isHttpOnlyPrefix = line.startsWith("#HttpOnly_", ignoreCase = true)
+                    if (line.startsWith("#") && !isHttpOnlyPrefix) continue
+
+                    val body = if (isHttpOnlyPrefix) line.substring(10).trimStart() else line
+                    val cols = if (body.contains('\t')) {
+                        body.split('\t', limit = 7)
+                    } else {
+                        body.split(WHITESPACE_REGEX, limit = 7)
+                    }
                     if (cols.size < 7) continue
-                    val domain = cols[0].lowercase()
+
+                    val domain = cols[0].trim().lowercase()
                     if (ALLOWED_DOMAINS.none { domain.contains(it) }) continue
                     val name = cols[5].trim()
                     val value = cols[6].trim()
                     if (name.isNotEmpty() && value.isNotEmpty()) {
-                        pairs[name] = value
+                        if (domain.contains("youtube.com")) ytPairs[name] = value else otherGooglePairs[name] = value
                     }
                 }
             }
 
             else -> {
-                val singleLine = trimmed
+                val singleLine = cleaned
                     .removePrefix("Cookie:")
                     .removePrefix("cookie:")
-                    .replace("\r", "")
                     .replace("\n", "; ")
                 for (part in singleLine.split(";")) {
                     val item = part.trim()
@@ -112,26 +125,34 @@ object YouTubeAuthHelper {
                     val name = item.substring(0, eq).trim()
                     val value = item.substring(eq + 1).trim()
                     if (name.isNotEmpty() && value.isNotEmpty()) {
-                        pairs[name] = value
+                        ytPairs[name] = value
                     }
                 }
             }
         }
 
-        if (pairs.isEmpty()) {
+        // Merge with youtube.com cookies taking precedence over generic google.com cookies
+        val merged = LinkedHashMap<String, String>(otherGooglePairs.size + ytPairs.size)
+        merged.putAll(otherGooglePairs)
+        merged.putAll(ytPairs)
+
+        if (merged.isEmpty()) {
             return Result.failure(
-                IllegalArgumentException("No valid YouTube cookies found. Paste a Cookie header, cookies.txt, or Cookie-Editor JSON.")
+                IllegalArgumentException(
+                    "No valid YouTube cookies found. Import a cookies.txt file from youtube.com, or paste a Cookie header / Cookie-Editor JSON."
+                )
             )
         }
 
-        val hasAuth = pairs.keys.any { it in AUTH_COOKIE_NAMES }
-        val normalizedHeader = pairs.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        val hasAuth = merged.keys.any { it in AUTH_COOKIE_NAMES }
+        val normalizedHeader = merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
         val sapisid = extractSapisid(normalizedHeader).orEmpty()
 
-        if (!hasAuth || sapisid.isBlank()) {
+        if (!hasAuth) {
             return Result.failure(
                 IllegalArgumentException(
-                    "Missing YouTube login cookies (SAPISID / __Secure-3PAPISID). Make sure you are signed in to youtube.com before exporting cookies."
+                    "Found ${merged.size} cookies, but no YouTube login cookies (SID / SAPISID / LOGIN_INFO). " +
+                        "Make sure you are signed in to youtube.com before exporting."
                 )
             )
         }
@@ -140,16 +161,28 @@ object YouTubeAuthHelper {
             ParsedYouTubeCookies(
                 cookieHeader = normalizedHeader,
                 sapisid = sapisid,
-                cookieCount = pairs.size
+                cookieCount = merged.size
             )
         )
     }
 
     private fun looksLikeNetscapeCookies(text: String): Boolean {
-        if (text.contains("# Netscape HTTP Cookie File", ignoreCase = true)) return true
-        return text.lineSequence().any { line ->
-            val l = line.trim().removePrefix("#HttpOnly_")
-            !l.startsWith("#") && l.count { it == '\t' } >= 6
+        if (text.contains("Netscape HTTP Cookie File", ignoreCase = true) ||
+            text.contains("HTTP Cookie File", ignoreCase = true)
+        ) {
+            return true
+        }
+        return text.lineSequence().any { rawLine ->
+            val l = rawLine.trim()
+            if (l.isEmpty()) return@any false
+            val isHttpOnly = l.startsWith("#HttpOnly_", ignoreCase = true)
+            if (l.startsWith("#") && !isHttpOnly) return@any false
+            val body = if (isHttpOnly) l.substring(10).trimStart() else l
+            if (body.count { it == '\t' } >= 6) return@any true
+            val cols = body.split(WHITESPACE_REGEX, limit = 7)
+            cols.size >= 7 &&
+                (cols[1].equals("TRUE", ignoreCase = true) || cols[1].equals("FALSE", ignoreCase = true)) &&
+                (cols[3].equals("TRUE", ignoreCase = true) || cols[3].equals("FALSE", ignoreCase = true))
         }
     }
 
