@@ -2,17 +2,22 @@ package io.redpotify.app.data.youtube
 
 import android.net.Uri
 import androidx.annotation.OptIn
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.dash.DashMediaSource
 import androidx.media3.exoplayer.dash.manifest.DashManifestParser
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import io.redpotify.app.core.diagnostics.PlaybackDiagnosticsLog
 import io.redpotify.app.core.network.NetDiag
 import io.redpotify.app.core.network.NetworkFactory
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -37,13 +42,17 @@ data class AudioStreamOption(
  * - Appends `&rn=<counter>` request number to `/videoplayback`.
  * - Converts `Range: bytes=start-end` header to `&range=start-end` query param for DASH, normalizing 200 -> 206.
  * - Sends `POST` with `{0x78, 0}` on web clients with automatic `GET` fallback on 400/403/405.
- * - Aligns User-Agent, Origin, Referer, Sec-Fetch-*, and TE: trailers with the InnerTube client (`c=` param).
+ * - Aligns User-Agent, Origin, Referer, Sec-Fetch-*, and TE: trailers with the InnerTube client
+ *   from either query params (`?c=IOS`) or path params (`/c/IOS/`).
+ * - Validates full HLS chains (master -> variant -> chunk) before returning HLS streams.
+ * - Fails fast on HTTP 403/404/410/415/451 instead of silently retrying in STATE_BUFFERING.
  */
 object YouTubePlaybackHttp {
 
     private const val YOUTUBE_ORIGIN = "https://www.youtube.com"
     private val POST_BODY = byteArrayOf(0x78, 0x00)
     private val requestNumber = AtomicLong(0L)
+    private val NON_RETRYABLE_HTTP_CODES = setOf(403, 404, 410, 415, 451)
 
     private val streamUserAgents: MutableMap<String, String> =
         Collections.synchronizedMap(object : LinkedHashMap<String, String>(128, 0.75f, true) {
@@ -51,22 +60,31 @@ object YouTubePlaybackHttp {
                 size > 256
         })
 
-    fun registerStreamUserAgent(url: String, userAgent: String?) {
-        if (url.isBlank() || userAgent.isNullOrBlank()) return
-        streamUserAgents[streamKey(url)] = userAgent
+    fun extractPathParam(url: HttpUrl, key: String): String? {
+        val segs = url.pathSegments
+        for (i in 0 until segs.size - 1) {
+            if (segs[i].equals(key, ignoreCase = true) && segs[i + 1].isNotBlank()) {
+                return segs[i + 1]
+            }
+        }
+        return null
     }
 
-    private fun streamKey(url: String): String =
-        url.substringBefore("&range=").substringBefore("&rn=")
+    fun extractClientParam(url: HttpUrl): String? =
+        url.queryParameter("c")?.takeIf { it.isNotBlank() }
+            ?: extractPathParam(url, "c")
 
-    fun resolveUserAgent(rawUrl: String, explicitUa: String? = null): String {
-        if (!explicitUa.isNullOrBlank()) return explicitUa
-        streamUserAgents[streamKey(rawUrl)]?.let { return it }
+    fun extractIpParam(url: HttpUrl): String? =
+        url.queryParameter("ip")?.takeIf { it.isNotBlank() }
+            ?: extractPathParam(url, "ip")
+
+    private fun detectKnownClientUserAgent(rawUrl: String): String? {
         if (runCatching { YoutubeParsingHelper.isVisionOsStreamingUrl(rawUrl) }.getOrDefault(false)) {
             return runCatching { YoutubeParsingHelper.getVisionOsUserAgent(null) }
                 .getOrDefault("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15")
         }
-        return when (rawUrl.toHttpUrlOrNull()?.queryParameter("c")) {
+        val parsed = rawUrl.toHttpUrlOrNull() ?: return null
+        return when (extractClientParam(parsed)?.uppercase()) {
             "VISIONOS" -> runCatching { YoutubeParsingHelper.getVisionOsUserAgent(null) }
                 .getOrDefault("Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15")
             "TVHTML5" -> "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
@@ -77,8 +95,34 @@ object YouTubePlaybackHttp {
             "ANDROID_VR" -> "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
             "ANDROID" -> "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip"
             "IOS" -> "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
-            else -> OkHttpDownloader.USER_AGENT
+            else -> null
         }
+    }
+
+    fun registerStreamUserAgent(url: String, userAgent: String?) {
+        if (url.isBlank() || userAgent.isNullOrBlank()) return
+        // Never allow the generic Firefox desktop fallback UA to shadow a known mobile/TV/visionOS URL UA.
+        if (userAgent == OkHttpDownloader.USER_AGENT && detectKnownClientUserAgent(url) != null) {
+            return
+        }
+        streamUserAgents[streamKey(url)] = userAgent
+    }
+
+    private fun streamKey(url: String): String =
+        url.substringBefore("&range=").substringBefore("&rn=")
+
+    fun resolveUserAgent(rawUrl: String, explicitUa: String? = null): String {
+        if (!explicitUa.isNullOrBlank()) {
+            if (explicitUa != OkHttpDownloader.USER_AGENT || detectKnownClientUserAgent(rawUrl) == null) {
+                return explicitUa
+            }
+        }
+        streamUserAgents[streamKey(rawUrl)]?.let { cached ->
+            if (cached != OkHttpDownloader.USER_AGENT || detectKnownClientUserAgent(rawUrl) == null) {
+                return cached
+            }
+        }
+        return detectKnownClientUserAgent(rawUrl) ?: OkHttpDownloader.USER_AGENT
     }
 
     fun buildClient(
@@ -121,7 +165,8 @@ object YouTubePlaybackHttp {
                 }
 
                 val ua = resolveUserAgent(req.url.toString())
-                val clientParam = req.url.queryParameter("c")
+                val clientParam = extractClientParam(req.url)?.uppercase()
+                val urlIp = extractIpParam(req.url) ?: "?"
                 val isWebUrl = runCatching { YoutubeParsingHelper.isWebStreamingUrl(targetUrl) }.getOrDefault(false) ||
                     clientParam in setOf(
                         "WEB", "MWEB", "TVHTML5", "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
@@ -163,7 +208,7 @@ object YouTubePlaybackHttp {
                     response = chain.proceed(buildAttempt(usePost = false))
                 }
                 if (isVideoPlayback && !response.isSuccessful) {
-                    val detail = "HTTP ${response.code} c=$clientParam urlIp=${req.url.queryParameter("ip") ?: "?"} dns=${NetDiag.resolvedFor(host)}"
+                    val detail = "HTTP ${response.code} c=${clientParam ?: "null"} urlIp=$urlIp dns=${NetDiag.resolvedFor(host)}"
                     NetDiag.lastFailure = detail
                     PlaybackDiagnosticsLog.log("VIDEO_HTTP", detail, client = clientParam, httpCode = response.code)
                 }
@@ -243,6 +288,97 @@ object YouTubePlaybackHttp {
         return dashProbeClient.awaitCancellableUse(dashReq) { evaluateProbeResponse(it) }
     }
 
+    /**
+     * Port of RedTube's full HLS chain probe (`master.m3u8 -> variant.m3u8 -> real media segment`).
+     * `manifest.googlevideo.com` often returns 200 even when the actual `rr*.googlevideo.com`
+     * media chunks return HTTP 403.
+     */
+    suspend fun probeHlsChainCancellable(
+        base: OkHttpClient,
+        hlsUrl: String,
+        userAgent: String,
+        isGapis: Boolean
+    ): Boolean {
+        val hlsClient = NetworkFactory.stripRetryInterceptor(base).newBuilder()
+            .connectTimeout(2500, TimeUnit.MILLISECONDS)
+            .readTimeout(2500, TimeUnit.MILLISECONDS)
+            .callTimeout(3500, TimeUnit.MILLISECONDS)
+            .build()
+
+        suspend fun fetchText(url: String): String? {
+            val req = Request.Builder().url(url).header("User-Agent", userAgent).apply {
+                if (!isGapis) {
+                    header("Origin", YOUTUBE_ORIGIN)
+                    header("Referer", "$YOUTUBE_ORIGIN/")
+                }
+            }.build()
+            return hlsClient.awaitCancellableUse(req) { resp ->
+                if (!resp.isSuccessful) {
+                    PlaybackDiagnosticsLog.log("HLS_PROBE", "Playlist HTTP ${resp.code}", httpCode = resp.code)
+                    return@awaitCancellableUse null
+                }
+                resp.body?.string()
+            }
+        }
+
+        val master = fetchText(hlsUrl) ?: return false
+        val variantUrl = master.lineSequence()
+            .map { it.trim() }
+            .firstOrNull { it.startsWith("http://") || it.startsWith("https://") }
+            ?: return false
+        val variantText = fetchText(variantUrl) ?: return false
+        val chunkUrl = variantText.lineSequence()
+            .map { it.trim() }
+            .firstOrNull { it.startsWith("http://") || it.startsWith("https://") }
+            ?: return false
+        registerStreamUserAgent(chunkUrl, userAgent)
+        val chunkReq = Request.Builder().url(chunkUrl).header("User-Agent", userAgent).apply {
+            if (!isGapis) {
+                header("Origin", YOUTUBE_ORIGIN)
+                header("Referer", "$YOUTUBE_ORIGIN/")
+            }
+        }.build()
+        return hlsClient.awaitCancellableUse(chunkReq) { resp ->
+            if (!resp.isSuccessful) {
+                val host = resp.request.url.host.lowercase()
+                NetDiag.lastFailure = "HTTP ${resp.code} c=${extractClientParam(resp.request.url) ?: "null"} urlIp=${extractIpParam(resp.request.url) ?: "?"} dns=${NetDiag.resolvedFor(host)}"
+                PlaybackDiagnosticsLog.log("HLS_CHUNK", "Chunk HTTP ${resp.code}", httpCode = resp.code)
+                return@awaitCancellableUse false
+            }
+            val ct = resp.header("Content-Type")?.lowercase().orEmpty()
+            if (ct.startsWith("text/html") || ct.startsWith("text/plain")) {
+                return@awaitCancellableUse false
+            }
+            resp.body?.source()?.request(1) == true
+        }
+    }
+
+    internal fun isNonRetryableHttpCode(code: Int): Boolean = code in NON_RETRYABLE_HTTP_CODES
+
+    @OptIn(UnstableApi::class)
+    internal fun resolveRetryDelayMs(error: Throwable?, fallback: () -> Long): Long {
+        val httpEx = generateSequence(error) { it.cause }
+            .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+            .firstOrNull()
+        if (httpEx != null && isNonRetryableHttpCode(httpEx.responseCode)) {
+            return C.TIME_UNSET
+        }
+        return fallback()
+    }
+
+    /**
+     * Fails fast on non-retryable HTTP statuses (403, 404, 410, 415, 451) so ExoPlayer invokes
+     * `onPlayerError` immediately instead of stalling in `STATE_BUFFERING` retrying a dead URL.
+     */
+    @OptIn(UnstableApi::class)
+    fun fastFailLoadErrorPolicy(): LoadErrorHandlingPolicy =
+        object : DefaultLoadErrorHandlingPolicy() {
+            override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
+                resolveRetryDelayMs(loadErrorInfo.exception) {
+                    super.getRetryDelayMsFor(loadErrorInfo)
+                }
+        }
+
     @OptIn(UnstableApi::class)
     fun createAudioMediaSource(
         option: AudioStreamOption,
@@ -252,6 +388,7 @@ object YouTubePlaybackHttp {
         forceProgressive: Boolean = false
     ): MediaSource {
         option.userAgent?.let { registerStreamUserAgent(option.url, it) }
+        val policy = fastFailLoadErrorPolicy()
         val manifestXml = if (forceProgressive) null else option.dashManifestXml
         if (!manifestXml.isNullOrBlank()) {
             val parsed = runCatching {
@@ -259,10 +396,12 @@ object YouTubePlaybackHttp {
             }.getOrNull()
             if (parsed != null) {
                 return DashMediaSource.Factory(dashDataSourceFactory)
+                    .setLoadErrorHandlingPolicy(policy)
                     .createMediaSource(parsed, mediaItem)
             }
         }
         return ProgressiveMediaSource.Factory(progressiveDataSourceFactory)
+            .setLoadErrorHandlingPolicy(policy)
             .createMediaSource(mediaItem)
     }
 
@@ -270,5 +409,7 @@ object YouTubePlaybackHttp {
     fun createHlsMediaSource(
         mediaItem: MediaItem,
         hlsDataSourceFactory: DataSource.Factory
-    ): MediaSource = HlsMediaSource.Factory(hlsDataSourceFactory).createMediaSource(mediaItem)
+    ): MediaSource = HlsMediaSource.Factory(hlsDataSourceFactory)
+        .setLoadErrorHandlingPolicy(fastFailLoadErrorPolicy())
+        .createMediaSource(mediaItem)
 }

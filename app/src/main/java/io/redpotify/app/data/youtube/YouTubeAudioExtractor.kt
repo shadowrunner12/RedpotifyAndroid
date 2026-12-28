@@ -385,7 +385,8 @@ class YouTubeAudioExtractor(
                 val url = "https://www.youtube.com/watch?v=$videoId"
                 val info = StreamInfo.getInfo(ServiceList.YouTube, url)
 
-                // Direct audio URLs without extra YoutubeProgressiveDashManifestCreator calls per stream
+                // Preserve null userAgent so YouTubePlaybackHttp.resolveUserAgent detects the exact
+                // client UA (VISIONOS / ANDROID_VR / IOS / TVHTML5) from the stream URL.
                 val streams = info.audioStreams
                     .filter { !it.content.isNullOrBlank() }
                     .map { a ->
@@ -395,28 +396,84 @@ class YouTubeAudioExtractor(
                             mimeType = a.format?.mimeType ?: "audio/mp4",
                             isOriginal = a.audioTrackType == AudioTrackType.ORIGINAL || a.audioTrackType == null,
                             dashManifestXml = null,
-                            userAgent = OkHttpDownloader.USER_AGENT
+                            userAgent = null
                         )
                     }
                     .sortedByDescending { it.bitrateKbps }
 
-                streams.forEach { YouTubePlaybackHttp.registerStreamUserAgent(it.url, it.userAgent) }
                 val hlsUrl = info.hlsUrl?.takeIf { it.isNotBlank() }
 
                 if (streams.isEmpty() && hlsUrl == null) {
                     error("No playable audio streams found for video $videoId")
                 }
 
-                Result.success(
-                    ResolvedAudioStreams(
-                        videoId = videoId,
-                        title = info.name.orEmpty(),
-                        uploader = info.uploaderName.orEmpty(),
-                        durationSecs = info.duration.coerceAtLeast(0L),
-                        audioStreams = streams,
-                        hlsUrl = hlsUrl
+                val noRetryBase = NetworkFactory.stripRetryInterceptor(audioClientProvider())
+                var npFailureDetail = "NewPipe stream rejected by YouTube (probe failed)"
+                val primary = streams.firstOrNull { it.isOriginal } ?: streams.firstOrNull()
+                if (primary != null) {
+                    val ua = YouTubePlaybackHttp.resolveUserAgent(primary.url)
+                    val probeStartMs = System.currentTimeMillis()
+                    val code = try {
+                        withTimeoutOrNull(3_000L) {
+                            YouTubePlaybackHttp.probeStreamCancellable(noRetryBase, primary.url, ua)
+                        } ?: 408
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        PlaybackDiagnosticsLog.logError("NP_PROBE_ERR", t, client = "newpipe")
+                        0
+                    }
+                    PlaybackDiagnosticsLog.log(
+                        "NP_PROBE",
+                        "probe ${if (code in 200..299) "ok" else "fail"} (${primary.bitrateKbps}kbps ${primary.mimeType})",
+                        client = "newpipe",
+                        httpCode = code,
+                        durationMs = System.currentTimeMillis() - probeStartMs
                     )
-                )
+                    if (code in 200..299) {
+                        return@withContext Result.success(
+                            ResolvedAudioStreams(
+                                videoId = videoId,
+                                title = info.name.orEmpty(),
+                                uploader = info.uploaderName.orEmpty(),
+                                durationSecs = info.duration.coerceAtLeast(0L),
+                                audioStreams = streams,
+                                hlsUrl = hlsUrl
+                            )
+                        )
+                    }
+                    npFailureDetail = "NewPipe audio probe HTTP $code"
+                }
+
+                if (hlsUrl != null) {
+                    val hlsUa = YouTubePlaybackHttp.resolveUserAgent(hlsUrl)
+                    val hlsOk = try {
+                        withTimeoutOrNull(3_500L) {
+                            YouTubePlaybackHttp.probeHlsChainCancellable(noRetryBase, hlsUrl, hlsUa, isGapis = true)
+                        } ?: false
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        PlaybackDiagnosticsLog.logError("NP_HLS_ERR", t, client = "newpipe")
+                        false
+                    }
+                    PlaybackDiagnosticsLog.log("NP_HLS", "hls probe ${if (hlsOk) "ok" else "fail"}", client = "newpipe")
+                    if (hlsOk) {
+                        return@withContext Result.success(
+                            ResolvedAudioStreams(
+                                videoId = videoId,
+                                title = info.name.orEmpty(),
+                                uploader = info.uploaderName.orEmpty(),
+                                durationSecs = info.duration.coerceAtLeast(0L),
+                                audioStreams = emptyList(),
+                                hlsUrl = hlsUrl
+                            )
+                        )
+                    }
+                    npFailureDetail = "NewPipe HLS segment rejected ($npFailureDetail)"
+                }
+
+                Result.failure(IllegalStateException(npFailureDetail))
             } catch (ce: CancellationException) {
                 cancelInFlight()
                 throw ce
@@ -726,9 +783,33 @@ class YouTubeAudioExtractor(
                 lastError = "InnerTube ${profile.label} audio probe HTTP $probeCode"
             }
             if (!parsed.hlsUrl.isNullOrBlank()) {
-                recordWorkingClient(profile.label)
-                PlaybackDiagnosticsLog.log("IT_HLS", "Using HLS fallback", client = profile.label)
-                return Result.success(parsed.copy(audioStreams = emptyList()))
+                val hlsStartMs = System.currentTimeMillis()
+                val hlsOk = try {
+                    withTimeoutOrNull(4_000L) {
+                        YouTubePlaybackHttp.probeHlsChainCancellable(
+                            base = noRetryBase,
+                            hlsUrl = parsed.hlsUrl,
+                            userAgent = profile.userAgent,
+                            isGapis = profile.useGapis
+                        )
+                    } ?: false
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    PlaybackDiagnosticsLog.logError("HLS_PROBE_ERR", t, client = profile.label)
+                    false
+                }
+                PlaybackDiagnosticsLog.log(
+                    "IT_HLS",
+                    "hls probe ${if (hlsOk) "ok" else "fail"}",
+                    client = profile.label,
+                    durationMs = System.currentTimeMillis() - hlsStartMs
+                )
+                if (hlsOk) {
+                    recordWorkingClient(profile.label)
+                    return Result.success(parsed.copy(audioStreams = emptyList()))
+                }
+                lastError = "InnerTube ${profile.label} HLS segment rejected"
             }
         }
 

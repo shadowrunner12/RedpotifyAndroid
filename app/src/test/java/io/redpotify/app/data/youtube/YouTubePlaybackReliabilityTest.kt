@@ -241,4 +241,109 @@ class YouTubePlaybackReliabilityTest {
         assertFalse(watchdog.onTick(isBuffering = true, playWhenReady = true, isPlaying = false, isOffline = false, hasStream = true, hasError = false, currentPositionMs = 6000L))
         assertTrue(watchdog.onTick(isBuffering = true, playWhenReady = true, isPlaying = false, isOffline = false, hasStream = true, hasError = false, currentPositionMs = 6000L))
     }
+
+    @Test
+    fun `extractClientParam and extractIpParam handle path-based videoplayback URLs and preserve client UA`() {
+        val url = server.url("/videoplayback/id/abc123/c/IOS/ip/1.2.3.4/seg.m4s")
+        assertEquals("IOS", YouTubePlaybackHttp.extractClientParam(url))
+        assertEquals("1.2.3.4", YouTubePlaybackHttp.extractIpParam(url))
+
+        // Generic Firefox fallback must NOT shadow explicit client UA
+        YouTubePlaybackHttp.registerStreamUserAgent(url.toString(), OkHttpDownloader.USER_AGENT)
+        val resolvedUa = YouTubePlaybackHttp.resolveUserAgent(url.toString())
+        assertTrue("Expected iOS UA, got $resolvedUa", resolvedUa.contains("com.google.ios.youtube"))
+    }
+
+    @Test
+    fun `probeHlsChainCancellable rejects dead 403 chunk and accepts playable chunk`() = runBlocking {
+        val masterUrl = server.url("/master.m3u8").toString()
+        val variantUrl = server.url("/variant.m3u8").toString()
+        val chunkUrl = server.url("/videoplayback/id/abc/itag/234/seg.ts").toString()
+        var chunkCode = 403
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when {
+                    request.path == "/master.m3u8" ->
+                        MockResponse().setResponseCode(200).setBody("#EXTM3U\n$variantUrl\n")
+                    request.path == "/variant.m3u8" ->
+                        MockResponse().setResponseCode(200).setBody("#EXTM3U\n$chunkUrl\n")
+                    request.path?.startsWith("/videoplayback") == true ->
+                        MockResponse().setResponseCode(chunkCode)
+                            .addHeader("Content-Type", "audio/mp4")
+                            .setBody(if (chunkCode == 200) "audio-chunk" else "")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val client = OkHttpClient.Builder().build()
+        assertFalse(YouTubePlaybackHttp.probeHlsChainCancellable(client, masterUrl, "test-ua", isGapis = true))
+
+        chunkCode = 200
+        assertTrue(YouTubePlaybackHttp.probeHlsChainCancellable(client, masterUrl, "test-ua", isGapis = true))
+    }
+
+    @Test
+    fun `resolveViaInnerTube does not accept unprobed HLS when chunk returns 403 or poison lastWorkingClient`() = runBlocking {
+        val masterUrl = server.url("/api/manifest/hls_playlist/master.m3u8").toString()
+        val variantUrl = server.url("/variant.m3u8").toString()
+        val deadAudioUrl = server.url("/videoplayback?c=IOS&ip=1.2.3.4").toString()
+        val deadChunkUrl = server.url("/videoplayback/id/xyz/seg.ts").toString()
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = request.path.orEmpty()
+                return when {
+                    p.startsWith("/youtubei/v1/visitor_id") ->
+                        MockResponse().setResponseCode(200).setBody("""{"responseContext":{"visitorData":"v"}}""")
+                    p.startsWith("/youtubei/v1/player") ->
+                        MockResponse().setResponseCode(200).setBody(
+                            """
+                            {
+                              "playabilityStatus": {"status": "OK"},
+                              "videoDetails": {"title": "T", "author": "A", "lengthSeconds": "100"},
+                              "streamingData": {
+                                "hlsManifestUrl": "$masterUrl",
+                                "adaptiveFormats": [
+                                  {"itag": 140, "mimeType": "audio/mp4", "bitrate": 128000, "url": "$deadAudioUrl"}
+                                ]
+                              }
+                            }
+                            """.trimIndent()
+                        )
+                    p.startsWith("/api/manifest/hls_playlist/master.m3u8") ->
+                        MockResponse().setResponseCode(200).setBody("#EXTM3U\n$variantUrl\n")
+                    p == "/variant.m3u8" ->
+                        MockResponse().setResponseCode(200).setBody("#EXTM3U\n$deadChunkUrl\n")
+                    else -> MockResponse().setResponseCode(403)
+                }
+            }
+        }
+
+        val extractor = YouTubeAudioExtractor(
+            audioClientProvider = { OkHttpClient.Builder().build() },
+            originOverride = server.url("/").toString().trimEnd('/'),
+            gapisPlayerUrlOverride = server.url("/youtubei/v1/player?prettyPrint=false").toString(),
+            newPipeFallbackOverride = { Result.failure(IllegalStateException("no fallback")) },
+            initNewPipe = false
+        )
+
+        val result = extractor.resolveAudioStreams("dQw4w9WgXcQ", forceRefresh = true, totalBudgetMs = 6_000L)
+        assertTrue(result.isFailure)
+        assertNull("Broken HLS client must NOT be saved as lastWorkingClient", extractor.lastWorkingClient)
+    }
+
+    @Test
+    fun `fastFailLoadErrorPolicy refuses retries on non-retryable HTTP codes`() {
+        for (code in listOf(403, 404, 410, 415, 451)) {
+            assertTrue("Expected HTTP $code to be non-retryable", YouTubePlaybackHttp.isNonRetryableHttpCode(code))
+        }
+        assertFalse(YouTubePlaybackHttp.isNonRetryableHttpCode(500))
+        assertFalse(YouTubePlaybackHttp.isNonRetryableHttpCode(503))
+
+        // Generic IOException still delegates to ExoPlayer's default backoff
+        val delay = YouTubePlaybackHttp.resolveRetryDelayMs(java.io.IOException("transient")) { 1234L }
+        assertEquals(1234L, delay)
+    }
 }

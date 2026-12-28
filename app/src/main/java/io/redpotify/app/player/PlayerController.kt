@@ -603,6 +603,7 @@ class PlayerController(
         activeStreams = null
         activeStreamOption = null
         activeForceProgressive = false
+        NetDiag.lastFailure = null
 
         runCatching {
             exoPlayer.playWhenReady = false
