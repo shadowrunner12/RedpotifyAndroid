@@ -43,3 +43,8 @@
 -keepclassmembers class io.redpotify.app.data.youtube.potoken.PoTokenWebView {
     @android.webkit.JavascriptInterface <methods>;
 }
+
+# yt-dlp/ejs WebView solver bridge
+-keepclassmembers class io.redpotify.app.data.youtube.WebViewEjsEngine {
+    @android.webkit.JavascriptInterface <methods>;
+}

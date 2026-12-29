@@ -400,11 +400,14 @@ class YouTubePlaybackReliabilityTest {
 
         val res = extractor.resolveAudioStreams("dQw4w9WgXcQ", forceRefresh = true, totalBudgetMs = 8_000L)
         assertTrue(res.isFailure)
-        val msg = res.exceptionOrNull()?.message.orEmpty()
-        assertEquals("tv_downgraded (clientId=7) must be tried first when signed in", "7", seenClientIds.first())
-        assertEquals("web_safari (clientId=1) must be tried second when signed in", "1", seenClientIds[1])
+        val ex = res.exceptionOrNull() as? io.redpotify.app.core.diagnostics.PlaybackExtractionException
+        assertNotNull("Expected PlaybackExtractionException", ex)
+        val msg = ex!!.message.orEmpty()
+        assertEquals("web_safari (clientId=1) must be tried first when signed in", "1", seenClientIds.first())
+        assertEquals("tv_downgraded (clientId=7) must be tried second when signed in", "7", seenClientIds[1])
         assertEquals("mweb (clientId=2) must be tried third when signed in", "2", seenClientIds[2])
-        assertFalse("Must NOT blame saved cookies for anonymous LOGIN_REQUIRED: $msg", msg.contains("rejected the saved cookies"))
+        assertFalse("Must NOT require sign-in when ytcfg logged_in=true: $msg", ex.verdictResult.requiresYouTubeSignIn)
+        assertTrue(ex.verdictResult.verdict != io.redpotify.app.core.diagnostics.PlaybackVerdict.ACCOUNT)
         assertTrue("Error should include tv_downgraded attempt: $msg", msg.contains("tv_downgraded: HTTP 403"))
 
         val tvReq = recordedTvHeaders.first()
@@ -446,8 +449,12 @@ class YouTubePlaybackReliabilityTest {
 
         val res = extractor.resolveAudioStreams("dQw4w9WgXcQ", forceRefresh = true, totalBudgetMs = 6_000L)
         assertTrue(res.isFailure)
-        val msg = res.exceptionOrNull()?.message.orEmpty()
-        assertTrue("Expected cookie rejection when loggedOut=true, got: $msg", msg.contains("rejected the saved cookies"))
+        val ex = res.exceptionOrNull() as? io.redpotify.app.core.diagnostics.PlaybackExtractionException
+        assertNotNull("Expected PlaybackExtractionException", ex)
+        val msg = ex!!.message.orEmpty()
+        assertEquals(io.redpotify.app.core.diagnostics.PlaybackVerdict.ACCOUNT, ex.verdictResult.verdict)
+        assertTrue("Expected requiresYouTubeSignIn=true when loggedOut=true", ex.verdictResult.requiresYouTubeSignIn)
+        assertTrue("Expected [VERDICT=ACCOUNT] in message, got: $msg", msg.contains("[VERDICT=ACCOUNT]"))
         assertTrue("Expected li=0 in summary, got: $msg", msg.contains("li=0"))
     }
 

@@ -15,18 +15,28 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import io.redpotify.app.core.diagnostics.PlaybackDiagnosticsLog
+import io.redpotify.app.core.network.IpFamily
 import io.redpotify.app.core.network.NetDiag
 import io.redpotify.app.core.network.NetworkFactory
+import io.redpotify.app.core.network.RedpotifyDns
+import kotlinx.coroutines.CancellationException
+import okhttp3.Call
+import okhttp3.EventListener
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.SocketTimeoutException
 import java.util.Collections
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 data class AudioStreamOption(
     val url: String,
@@ -37,6 +47,25 @@ data class AudioStreamOption(
     val userAgent: String? = null
 )
 
+data class MediaProbeResult(
+    val ok: Boolean,
+    val httpCode: Int? = null,
+    val timedOut: Boolean = false,
+    val bytesRead: Int = 0,
+    val urlIpFamily: IpFamily = IpFamily.UNKNOWN,
+    val connectedFamily: IpFamily = IpFamily.UNKNOWN,
+    val durationMs: Long = 0L,
+    val detail: String = "",
+    val throwable: Throwable? = null
+) {
+    val httpLabel: String
+        get() = when {
+            timedOut -> "TIMEOUT"
+            httpCode != null -> httpCode.toString()
+            else -> "-"
+        }
+}
+
 /**
  * Port of RedTube's battle-tested YouTubePlaybackHttp for Media3 + OkHttp:
  * - Appends `&rn=<counter>` request number to `/videoplayback`.
@@ -44,7 +73,9 @@ data class AudioStreamOption(
  * - Sends `POST` with `{0x78, 0}` on web clients with automatic `GET` fallback on 400/403/405.
  * - Aligns User-Agent, Origin, Referer, Sec-Fetch-*, and TE: trailers with the InnerTube client
  *   from either query params (`?c=IOS`) or path params (`/c/IOS/`).
- * - Validates full HLS chains (master -> variant -> chunk) before returning HLS streams.
+ * - Matches socket IPv4/IPv6 family to `ip=` encoded in stream/HLS URLs to prevent IP-mismatch 403s.
+ * - Validates full HLS chains (master -> variant -> chunk) with ~10s VPN-friendly timeout and
+ *   reports real `TIMEOUT` instead of synthetic `HTTP 408`.
  * - Fails fast on HTTP 403/404/410/415/451 instead of silently retrying in STATE_BUFFERING.
  */
 object YouTubePlaybackHttp {
@@ -92,6 +123,21 @@ object YouTubePlaybackHttp {
         url.queryParameter("ip")?.takeIf { it.isNotBlank() }
             ?: extractPathParam(url, "ip")
 
+    fun extractUrlIpFamily(rawUrl: String): IpFamily {
+        val parsed = rawUrl.toHttpUrlOrNull() ?: return IpFamily.UNKNOWN
+        return NetDiag.detectIpFamily(extractIpParam(parsed))
+    }
+
+    /** Pins [url]'s host in [RedpotifyDns] to match the IP family encoded in `ip=` of [url]. */
+    fun pinHostFamilyFromUrl(base: OkHttpClient, url: String): IpFamily {
+        val parsed = url.toHttpUrlOrNull() ?: return IpFamily.UNKNOWN
+        val family = NetDiag.detectIpFamily(extractIpParam(parsed))
+        if (family != IpFamily.UNKNOWN) {
+            (base.dns as? RedpotifyDns)?.pinHostFamily(parsed.host, family)
+        }
+        return family
+    }
+
     private fun detectKnownClientUserAgent(rawUrl: String): String? {
         if (runCatching { YoutubeParsingHelper.isVisionOsStreamingUrl(rawUrl) }.getOrDefault(false)) {
             return runCatching { YoutubeParsingHelper.getVisionOsUserAgent(null) }
@@ -115,7 +161,6 @@ object YouTubePlaybackHttp {
 
     fun registerStreamUserAgent(url: String, userAgent: String?) {
         if (url.isBlank() || userAgent.isNullOrBlank()) return
-        // Never allow the generic Firefox desktop fallback UA to shadow a known mobile/TV/visionOS URL UA.
         if (userAgent == OkHttpDownloader.USER_AGENT && detectKnownClientUserAgent(url) != null) {
             return
         }
@@ -144,6 +189,7 @@ object YouTubePlaybackHttp {
         rangeParameterEnabled: Boolean,
         rnParameterEnabled: Boolean
     ): OkHttpClient {
+        val redpotifyDns = base.dns as? RedpotifyDns
         return base.newBuilder()
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(12, TimeUnit.SECONDS)
@@ -153,6 +199,13 @@ object YouTubePlaybackHttp {
                 val isVideoPlayback = req.url.encodedPath.startsWith("/videoplayback")
                 if (!host.endsWith("googlevideo.com") && !isVideoPlayback) {
                     return@addInterceptor chain.proceed(req)
+                }
+
+                // Match media socket IP family to `ip=` encoded in the googlevideo URL
+                val urlIp = extractIpParam(req.url)
+                val urlIpFamily = NetDiag.detectIpFamily(urlIp)
+                if (urlIpFamily != IpFamily.UNKNOWN) {
+                    redpotifyDns?.pinHostFamily(host, urlIpFamily)
                 }
 
                 var targetUrl = req.url.toString()
@@ -181,7 +234,6 @@ object YouTubePlaybackHttp {
                 val ua = resolveUserAgent(req.url.toString())
                 val streamCookie = resolveStreamCookies(req.url.toString())
                 val clientParam = extractClientParam(req.url)?.uppercase()
-                val urlIp = extractIpParam(req.url) ?: "?"
                 val isWebUrl = runCatching { YoutubeParsingHelper.isWebStreamingUrl(targetUrl) }.getOrDefault(false) ||
                     clientParam in setOf(
                         "WEB", "MWEB", "TVHTML5", "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
@@ -217,7 +269,8 @@ object YouTubePlaybackHttp {
                     chain.proceed(buildAttempt(usePost = tryPostFirst))
                 } catch (e: IOException) {
                     if (isVideoPlayback) {
-                        val detail = "${e.javaClass.simpleName} ${e.message?.take(50).orEmpty()} dns=${NetDiag.resolvedFor(host)}"
+                        val connFam = NetDiag.connectedFamilyFor(host)
+                        val detail = "${e.javaClass.simpleName} ${e.message?.take(50).orEmpty()} urlIp=${urlIp ?: "?"} conn=${connFam.label} dns=${NetDiag.resolvedFor(host)}"
                         NetDiag.lastFailure = detail
                         PlaybackDiagnosticsLog.log("HTTP_ERR", detail, client = clientParam)
                     }
@@ -228,7 +281,8 @@ object YouTubePlaybackHttp {
                     response = chain.proceed(buildAttempt(usePost = false))
                 }
                 if (isVideoPlayback && !response.isSuccessful) {
-                    val detail = "HTTP ${response.code} c=${clientParam ?: "null"} urlIp=$urlIp dns=${NetDiag.resolvedFor(host)}"
+                    val connFam = NetDiag.connectedFamilyFor(host)
+                    val detail = "HTTP ${response.code} c=${clientParam ?: "null"} urlIp=${urlIp ?: "?"} conn=${connFam.label} dns=${NetDiag.resolvedFor(host)}"
                     NetDiag.lastFailure = detail
                     PlaybackDiagnosticsLog.log("VIDEO_HTTP", detail, client = clientParam, httpCode = response.code)
                 }
@@ -243,24 +297,55 @@ object YouTubePlaybackHttp {
             .build()
     }
 
-    private fun buildProbeClient(base: OkHttpClient, rangeAndRn: Boolean): OkHttpClient {
+    private fun buildProbeClient(
+        base: OkHttpClient,
+        rangeAndRn: Boolean,
+        targetUrlFamily: IpFamily = IpFamily.UNKNOWN,
+        connectedRef: AtomicReference<IpFamily>? = null,
+        callTimeoutMs: Long = 5_000L
+    ): OkHttpClient {
         val noRetry = NetworkFactory.stripRetryInterceptor(base)
-        return buildClient(noRetry, rangeParameterEnabled = rangeAndRn, rnParameterEnabled = rangeAndRn)
+        val familyBound = if (targetUrlFamily != IpFamily.UNKNOWN) {
+            NetworkFactory.withIpFamily(noRetry, targetUrlFamily)
+        } else {
+            noRetry
+        }
+        val b = buildClient(familyBound, rangeParameterEnabled = rangeAndRn, rnParameterEnabled = rangeAndRn)
             .newBuilder()
-            .connectTimeout(2500, TimeUnit.MILLISECONDS)
-            .readTimeout(2500, TimeUnit.MILLISECONDS)
-            .callTimeout(3500, TimeUnit.MILLISECONDS)
-            .build()
+            .connectTimeout(3500, TimeUnit.MILLISECONDS)
+            .readTimeout(4000, TimeUnit.MILLISECONDS)
+            .callTimeout(callTimeoutMs, TimeUnit.MILLISECONDS)
+        if (connectedRef != null) {
+            b.eventListener(object : EventListener() {
+                override fun connectEnd(
+                    call: Call,
+                    inetSocketAddress: InetSocketAddress,
+                    proxy: Proxy,
+                    protocol: Protocol?
+                ) {
+                    val fam = NetDiag.addressToFamily(inetSocketAddress.address)
+                    if (fam != IpFamily.UNKNOWN) {
+                        connectedRef.set(fam)
+                        NetDiag.noteConnected(call.request().url.host, inetSocketAddress.address)
+                    }
+                }
+            })
+        }
+        return b.build()
     }
 
-    private fun evaluateProbeResponse(resp: okhttp3.Response): Int {
-        if (resp.code !in 200..299) return resp.code
+    private fun evaluateProbeResponse(resp: okhttp3.Response): Pair<Int, Int> {
+        if (resp.code !in 200..299) return resp.code to 0
         val ct = resp.header("Content-Type")?.lowercase().orEmpty()
         if (ct.contains("vnd.yt-ump") || ct.startsWith("text/html") || ct.startsWith("text/plain")) {
-            return 415
+            return 415 to 0
         }
-        val hasBytes = runCatching { resp.body?.source()?.request(1) == true }.getOrDefault(false)
-        return if (!hasBytes) 502 else resp.code
+        val readCount = runCatching {
+            val src = resp.body?.source() ?: return@runCatching 0
+            val buf = ByteArray(1024)
+            src.read(buf, 0, buf.size).coerceAtLeast(0)
+        }.getOrDefault(0)
+        return if (readCount <= 0) (502 to 0) else (resp.code to readCount)
     }
 
     /**
@@ -270,20 +355,111 @@ object YouTubePlaybackHttp {
      */
     fun probeStream(base: OkHttpClient, url: String, userAgent: String): Int {
         registerStreamUserAgent(url, userAgent)
-        val probeClient = buildProbeClient(base, rangeAndRn = false)
+        val urlFamily = pinHostFamilyFromUrl(base, url)
+        val probeClient = buildProbeClient(base, rangeAndRn = false, targetUrlFamily = urlFamily)
         val req = Request.Builder()
             .url(url)
             .header("Range", "bytes=0-1023")
             .build()
-        val firstCode = probeClient.newCall(req).execute().use { evaluateProbeResponse(it) }
+        val (firstCode, _) = probeClient.newCall(req).execute().use { evaluateProbeResponse(it) }
         if (firstCode in 200..299 || firstCode == 415 || firstCode == 502) return firstCode
 
-        val dashProbeClient = buildProbeClient(base, rangeAndRn = true)
+        val dashProbeClient = buildProbeClient(base, rangeAndRn = true, targetUrlFamily = urlFamily)
         val dashReq = Request.Builder()
             .url(url)
             .header("Range", "bytes=0-1023")
             .build()
-        return dashProbeClient.newCall(dashReq).execute().use { evaluateProbeResponse(it) }
+        return dashProbeClient.newCall(dashReq).execute().use { evaluateProbeResponse(it).first }
+    }
+
+    suspend fun probeStreamDetailedCancellable(
+        base: OkHttpClient,
+        url: String,
+        userAgent: String,
+        cookieHeader: String? = null
+    ): MediaProbeResult {
+        val startMs = System.currentTimeMillis()
+        registerStreamUserAgent(url, userAgent)
+        if (!cookieHeader.isNullOrBlank()) {
+            registerStreamCookies(url, cookieHeader)
+        }
+        val urlFamily = pinHostFamilyFromUrl(base, url)
+        val host = url.toHttpUrlOrNull()?.host.orEmpty()
+        val connRef = AtomicReference(IpFamily.UNKNOWN)
+
+        fun resolvedConnFamily(): IpFamily =
+            connRef.get().takeIf { it != IpFamily.UNKNOWN } ?: NetDiag.connectedFamilyFor(host)
+
+        return try {
+            val probeClient = buildProbeClient(
+                base = base,
+                rangeAndRn = false,
+                targetUrlFamily = urlFamily,
+                connectedRef = connRef
+            )
+            val req = Request.Builder()
+                .url(url)
+                .header("Range", "bytes=0-1023")
+                .build()
+            val (firstCode, firstBytes) = probeClient.awaitCancellableUse(req) { evaluateProbeResponse(it) }
+            if (firstCode in 200..299 || firstCode == 415 || firstCode == 502) {
+                return MediaProbeResult(
+                    ok = firstCode in 200..299,
+                    httpCode = firstCode,
+                    bytesRead = firstBytes,
+                    urlIpFamily = urlFamily,
+                    connectedFamily = resolvedConnFamily(),
+                    durationMs = System.currentTimeMillis() - startMs,
+                    detail = if (firstCode in 200..299) "direct ok" else "direct HTTP $firstCode"
+                )
+            }
+
+            val dashProbeClient = buildProbeClient(
+                base = base,
+                rangeAndRn = true,
+                targetUrlFamily = urlFamily,
+                connectedRef = connRef
+            )
+            val dashReq = Request.Builder()
+                .url(url)
+                .header("Range", "bytes=0-1023")
+                .build()
+            val (secondCode, secondBytes) = dashProbeClient.awaitCancellableUse(dashReq) { evaluateProbeResponse(it) }
+            MediaProbeResult(
+                ok = secondCode in 200..299,
+                httpCode = secondCode,
+                bytesRead = secondBytes,
+                urlIpFamily = urlFamily,
+                connectedFamily = resolvedConnFamily(),
+                durationMs = System.currentTimeMillis() - startMs,
+                detail = if (secondCode in 200..299) "dash probe ok" else "dash probe HTTP $secondCode"
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (ste: SocketTimeoutException) {
+            MediaProbeResult(
+                ok = false,
+                httpCode = null,
+                timedOut = true,
+                urlIpFamily = urlFamily,
+                connectedFamily = resolvedConnFamily(),
+                durationMs = System.currentTimeMillis() - startMs,
+                detail = "TIMEOUT (${ste.message ?: "socket timeout"})",
+                throwable = ste
+            )
+        } catch (t: Throwable) {
+            val timedOut = t.message?.contains("timeout", ignoreCase = true) == true
+            MediaProbeResult(
+                ok = false,
+                httpCode = null,
+                timedOut = timedOut,
+                urlIpFamily = urlFamily,
+                connectedFamily = resolvedConnFamily(),
+                durationMs = System.currentTimeMillis() - startMs,
+                detail = "${t.javaClass.simpleName}: ${t.message.orEmpty().take(100)}",
+                throwable = t
+            )
+        }
     }
 
     suspend fun probeStreamCancellable(
@@ -292,48 +468,65 @@ object YouTubePlaybackHttp {
         userAgent: String,
         cookieHeader: String? = null
     ): Int {
-        registerStreamUserAgent(url, userAgent)
-        if (!cookieHeader.isNullOrBlank()) {
-            registerStreamCookies(url, cookieHeader)
-        }
-        val probeClient = buildProbeClient(base, rangeAndRn = false)
-        val req = Request.Builder()
-            .url(url)
-            .header("Range", "bytes=0-1023")
-            .build()
-        val firstCode = probeClient.awaitCancellableUse(req) { evaluateProbeResponse(it) }
-        if (firstCode in 200..299 || firstCode == 415 || firstCode == 502) return firstCode
-
-        val dashProbeClient = buildProbeClient(base, rangeAndRn = true)
-        val dashReq = Request.Builder()
-            .url(url)
-            .header("Range", "bytes=0-1023")
-            .build()
-        return dashProbeClient.awaitCancellableUse(dashReq) { evaluateProbeResponse(it) }
+        val res = probeStreamDetailedCancellable(base, url, userAgent, cookieHeader)
+        return res.httpCode ?: 0
     }
 
     /**
-     * Port of RedTube's full HLS chain probe (`master.m3u8 -> variant.m3u8 -> real media segment`).
-     * Sends the exact same cookies, User-Agent, Origin/Referer, and X-Goog-Visitor-Id as the player
-     * request and registers them for ExoPlayer.
+     * Full HLS chain probe (`master.m3u8 -> variant.m3u8 -> first media segment bytes`).
+     * - Matches socket IP family to `ip=` in the manifest & segment URLs.
+     * - Uses VPN-friendly ~10s timeout budget (connect 4s, read 6s, per-call 8s).
+     * - Sends identical cookies, User-Agent, Origin/Referer, and X-Goog-Visitor-Id and registers
+     *   them for ExoPlayer.
      */
-    suspend fun probeHlsChainCancellable(
+    suspend fun probeHlsChainDetailedCancellable(
         base: OkHttpClient,
         hlsUrl: String,
         userAgent: String,
         isGapis: Boolean,
         cookieHeader: String? = null,
         visitorData: String? = null
-    ): Boolean {
+    ): MediaProbeResult {
+        val startMs = System.currentTimeMillis()
         registerStreamUserAgent(hlsUrl, userAgent)
         if (!cookieHeader.isNullOrBlank()) {
             registerStreamCookies(hlsUrl, cookieHeader)
         }
-        val hlsClient = NetworkFactory.stripRetryInterceptor(base).newBuilder()
-            .connectTimeout(2500, TimeUnit.MILLISECONDS)
-            .readTimeout(2500, TimeUnit.MILLISECONDS)
-            .callTimeout(3500, TimeUnit.MILLISECONDS)
-            .build()
+        val manifestFamily = pinHostFamilyFromUrl(base, hlsUrl)
+        val connRef = AtomicReference(IpFamily.UNKNOWN)
+        var lastUrlFamily = manifestFamily
+        var lastHost = hlsUrl.toHttpUrlOrNull()?.host.orEmpty()
+
+        fun resolvedConnFamily(): IpFamily =
+            connRef.get().takeIf { it != IpFamily.UNKNOWN } ?: NetDiag.connectedFamilyFor(lastHost)
+
+        fun buildHlsClient(targetFamily: IpFamily): OkHttpClient {
+            val noRetry = NetworkFactory.stripRetryInterceptor(base)
+            val familyBound = if (targetFamily != IpFamily.UNKNOWN) {
+                NetworkFactory.withIpFamily(noRetry, targetFamily)
+            } else {
+                noRetry
+            }
+            return familyBound.newBuilder()
+                .connectTimeout(4000, TimeUnit.MILLISECONDS)
+                .readTimeout(6000, TimeUnit.MILLISECONDS)
+                .callTimeout(8500, TimeUnit.MILLISECONDS)
+                .eventListener(object : EventListener() {
+                    override fun connectEnd(
+                        call: Call,
+                        inetSocketAddress: InetSocketAddress,
+                        proxy: Proxy,
+                        protocol: Protocol?
+                    ) {
+                        val fam = NetDiag.addressToFamily(inetSocketAddress.address)
+                        if (fam != IpFamily.UNKNOWN) {
+                            connRef.set(fam)
+                            NetDiag.noteConnected(call.request().url.host, inetSocketAddress.address)
+                        }
+                    }
+                })
+                .build()
+        }
 
         fun buildHlsRequest(url: String): Request = Request.Builder()
             .url(url)
@@ -352,46 +545,166 @@ object YouTubePlaybackHttp {
             }
             .build()
 
-        suspend fun fetchText(url: String): String? {
+        suspend fun fetchText(step: String, url: String): Pair<String?, Int?> {
+            val fam = pinHostFamilyFromUrl(base, url).takeIf { it != IpFamily.UNKNOWN } ?: manifestFamily
+            if (fam != IpFamily.UNKNOWN) lastUrlFamily = fam
+            lastHost = url.toHttpUrlOrNull()?.host.orEmpty()
+            val hlsClient = buildHlsClient(fam)
             return hlsClient.awaitCancellableUse(buildHlsRequest(url)) { resp ->
                 if (!resp.isSuccessful) {
-                    PlaybackDiagnosticsLog.log("HLS_PROBE", "Playlist HTTP ${resp.code}", httpCode = resp.code)
-                    return@awaitCancellableUse null
+                    PlaybackDiagnosticsLog.log("HLS_PROBE", "$step HTTP ${resp.code}", httpCode = resp.code)
+                    return@awaitCancellableUse (null to resp.code)
                 }
-                resp.body?.string()
+                (resp.body?.string() to resp.code)
             }
         }
 
-        val master = fetchText(hlsUrl) ?: return false
-        val variantUrl = master.lineSequence()
-            .map { it.trim() }
-            .firstOrNull { it.startsWith("http://") || it.startsWith("https://") }
-            ?: return false
-        registerStreamUserAgent(variantUrl, userAgent)
-        if (!cookieHeader.isNullOrBlank()) registerStreamCookies(variantUrl, cookieHeader)
+        return try {
+            val (master, masterCode) = fetchText("master", hlsUrl)
+            if (master == null) {
+                return MediaProbeResult(
+                    ok = false,
+                    httpCode = masterCode,
+                    urlIpFamily = lastUrlFamily,
+                    connectedFamily = resolvedConnFamily(),
+                    durationMs = System.currentTimeMillis() - startMs,
+                    detail = "HLS master HTTP ${masterCode ?: "-"}"
+                )
+            }
+            val variantUrl = master.lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.startsWith("http://") || it.startsWith("https://") }
+                ?: return MediaProbeResult(
+                    ok = false,
+                    httpCode = masterCode,
+                    urlIpFamily = lastUrlFamily,
+                    connectedFamily = resolvedConnFamily(),
+                    durationMs = System.currentTimeMillis() - startMs,
+                    detail = "HLS master had no variant URL"
+                )
+            registerStreamUserAgent(variantUrl, userAgent)
+            if (!cookieHeader.isNullOrBlank()) registerStreamCookies(variantUrl, cookieHeader)
 
-        val variantText = fetchText(variantUrl) ?: return false
-        val chunkUrl = variantText.lineSequence()
-            .map { it.trim() }
-            .firstOrNull { it.startsWith("http://") || it.startsWith("https://") }
-            ?: return false
-        registerStreamUserAgent(chunkUrl, userAgent)
-        if (!cookieHeader.isNullOrBlank()) registerStreamCookies(chunkUrl, cookieHeader)
+            val (variantText, variantCode) = fetchText("variant", variantUrl)
+            if (variantText == null) {
+                return MediaProbeResult(
+                    ok = false,
+                    httpCode = variantCode,
+                    urlIpFamily = lastUrlFamily,
+                    connectedFamily = resolvedConnFamily(),
+                    durationMs = System.currentTimeMillis() - startMs,
+                    detail = "HLS variant HTTP ${variantCode ?: "-"}"
+                )
+            }
+            val chunkUrl = variantText.lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.startsWith("http://") || it.startsWith("https://") }
+                ?: return MediaProbeResult(
+                    ok = false,
+                    httpCode = variantCode,
+                    urlIpFamily = lastUrlFamily,
+                    connectedFamily = resolvedConnFamily(),
+                    durationMs = System.currentTimeMillis() - startMs,
+                    detail = "HLS variant had no segment URL"
+                )
+            registerStreamUserAgent(chunkUrl, userAgent)
+            if (!cookieHeader.isNullOrBlank()) registerStreamCookies(chunkUrl, cookieHeader)
 
-        return hlsClient.awaitCancellableUse(buildHlsRequest(chunkUrl)) { resp ->
-            if (!resp.isSuccessful) {
+            val chunkFamily = pinHostFamilyFromUrl(base, chunkUrl).takeIf { it != IpFamily.UNKNOWN } ?: lastUrlFamily
+            if (chunkFamily != IpFamily.UNKNOWN) lastUrlFamily = chunkFamily
+            lastHost = chunkUrl.toHttpUrlOrNull()?.host.orEmpty()
+            val chunkClient = buildHlsClient(chunkFamily)
+
+            chunkClient.awaitCancellableUse(buildHlsRequest(chunkUrl)) { resp ->
                 val host = resp.request.url.host.lowercase()
-                NetDiag.lastFailure = "HTTP ${resp.code} c=${extractClientParam(resp.request.url) ?: "null"} urlIp=${extractIpParam(resp.request.url) ?: "?"} dns=${NetDiag.resolvedFor(host)}"
-                PlaybackDiagnosticsLog.log("HLS_CHUNK", "Chunk HTTP ${resp.code}", httpCode = resp.code)
-                return@awaitCancellableUse false
+                val connFam = resolvedConnFamily()
+                if (!resp.isSuccessful) {
+                    val rawIp = extractIpParam(resp.request.url) ?: "?"
+                    NetDiag.lastFailure = "HTTP ${resp.code} c=${extractClientParam(resp.request.url) ?: "null"} urlIp=$rawIp conn=${connFam.label} dns=${NetDiag.resolvedFor(host)}"
+                    PlaybackDiagnosticsLog.log(
+                        "HLS_CHUNK",
+                        "Chunk HTTP ${resp.code} urlIp=${lastUrlFamily.label} conn=${connFam.label}",
+                        httpCode = resp.code,
+                        durationMs = System.currentTimeMillis() - startMs
+                    )
+                    return@awaitCancellableUse MediaProbeResult(
+                        ok = false,
+                        httpCode = resp.code,
+                        urlIpFamily = lastUrlFamily,
+                        connectedFamily = connFam,
+                        durationMs = System.currentTimeMillis() - startMs,
+                        detail = "HLS chunk HTTP ${resp.code}"
+                    )
+                }
+                val ct = resp.header("Content-Type")?.lowercase().orEmpty()
+                if (ct.startsWith("text/html") || ct.startsWith("text/plain")) {
+                    return@awaitCancellableUse MediaProbeResult(
+                        ok = false,
+                        httpCode = 415,
+                        urlIpFamily = lastUrlFamily,
+                        connectedFamily = connFam,
+                        durationMs = System.currentTimeMillis() - startMs,
+                        detail = "HLS chunk invalid Content-Type ($ct)"
+                    )
+                }
+                val readBytes = runCatching {
+                    val src = resp.body?.source() ?: return@runCatching 0
+                    val buf = ByteArray(1024)
+                    src.read(buf, 0, buf.size).coerceAtLeast(0)
+                }.getOrDefault(0)
+                MediaProbeResult(
+                    ok = readBytes > 0,
+                    httpCode = resp.code,
+                    bytesRead = readBytes,
+                    urlIpFamily = lastUrlFamily,
+                    connectedFamily = connFam,
+                    durationMs = System.currentTimeMillis() - startMs,
+                    detail = if (readBytes > 0) "HLS chunk ok (${readBytes}B)" else "HLS chunk empty body"
+                )
             }
-            val ct = resp.header("Content-Type")?.lowercase().orEmpty()
-            if (ct.startsWith("text/html") || ct.startsWith("text/plain")) {
-                return@awaitCancellableUse false
-            }
-            resp.body?.source()?.request(1) == true
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (ste: SocketTimeoutException) {
+            MediaProbeResult(
+                ok = false,
+                httpCode = null,
+                timedOut = true,
+                urlIpFamily = lastUrlFamily,
+                connectedFamily = resolvedConnFamily(),
+                durationMs = System.currentTimeMillis() - startMs,
+                detail = "HLS TIMEOUT (${ste.message ?: "socket timeout"})",
+                throwable = ste
+            )
+        } catch (t: Throwable) {
+            val timedOut = t.message?.contains("timeout", ignoreCase = true) == true
+            MediaProbeResult(
+                ok = false,
+                httpCode = null,
+                timedOut = timedOut,
+                urlIpFamily = lastUrlFamily,
+                connectedFamily = resolvedConnFamily(),
+                durationMs = System.currentTimeMillis() - startMs,
+                detail = "${t.javaClass.simpleName}: ${t.message.orEmpty().take(100)}",
+                throwable = t
+            )
         }
     }
+
+    suspend fun probeHlsChainCancellable(
+        base: OkHttpClient,
+        hlsUrl: String,
+        userAgent: String,
+        isGapis: Boolean,
+        cookieHeader: String? = null,
+        visitorData: String? = null
+    ): Boolean = probeHlsChainDetailedCancellable(
+        base = base,
+        hlsUrl = hlsUrl,
+        userAgent = userAgent,
+        isGapis = isGapis,
+        cookieHeader = cookieHeader,
+        visitorData = visitorData
+    ).ok
 
     internal fun isNonRetryableHttpCode(code: Int): Boolean = code in NON_RETRYABLE_HTTP_CODES
 

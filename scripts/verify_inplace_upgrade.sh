@@ -25,7 +25,7 @@ if [ -z "$PID1" ]; then
   adb logcat -d -t 80
   exit 1
 fi
-adb shell "mkdir -p /data/data/$PKG/files && echo 'redpotify-upgrade-sentinel-ok' > /data/data/$PKG/files/upgrade_sentinel.txt && ls -la /data/data/$PKG/files/"
+adb shell "mkdir -p /data/data/$PKG/files /data/data/$PKG/no_backup && echo 'redpotify-upgrade-sentinel-ok' > /data/data/$PKG/files/upgrade_sentinel.txt && echo 'redpotify-session-dir-ok' > /data/data/$PKG/no_backup/session_upgrade_sentinel.txt && ls -la /data/data/$PKG/files/ /data/data/$PKG/no_backup/"
 
 echo "=== 3. Upgrade IN-PLACE with new signed release ($NEW_APK) — NO uninstall ==="
 adb install -r "$NEW_APK"
@@ -42,11 +42,12 @@ if [ "$INSTALL_T1" != "$INSTALL_T2" ]; then
   exit 1
 fi
 
-echo "=== 4. Confirm persisted app data survived in-place upgrade ==="
+echo "=== 4. Confirm persisted app data & no_backup session storage survived in-place upgrade ==="
 SENTINEL=$(adb shell cat "/data/data/$PKG/files/upgrade_sentinel.txt" | tr -d '\r\n')
-echo "Sentinel after upgrade: $SENTINEL"
-if [ "$SENTINEL" != "redpotify-upgrade-sentinel-ok" ]; then
-  echo "ERROR: App data did NOT survive upgrade!"
+SESSION_SENTINEL=$(adb shell cat "/data/data/$PKG/no_backup/session_upgrade_sentinel.txt" | tr -d '\r\n')
+echo "Sentinel after upgrade: $SENTINEL | Session dir sentinel: $SESSION_SENTINEL"
+if [ "$SENTINEL" != "redpotify-upgrade-sentinel-ok" ] || [ "$SESSION_SENTINEL" != "redpotify-session-dir-ok" ]; then
+  echo "ERROR: App data or no_backup session storage did NOT survive upgrade!"
   exit 1
 fi
 

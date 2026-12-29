@@ -129,6 +129,18 @@ class NetworkFactory(
     fun buildClient(config: ProxyConfig, target: NetworkTarget): OkHttpClient {
         val builder = OkHttpClient.Builder()
             .dns(dns)
+            .eventListenerFactory {
+                object : okhttp3.EventListener() {
+                    override fun connectEnd(
+                        call: okhttp3.Call,
+                        inetSocketAddress: InetSocketAddress,
+                        proxy: Proxy,
+                        protocol: okhttp3.Protocol?
+                    ) {
+                        NetDiag.noteConnected(call.request().url.host, inetSocketAddress.address)
+                    }
+                }
+            }
             .connectionPool(ConnectionPool(8, 90, TimeUnit.SECONDS))
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(if (target == NetworkTarget.AUDIO) 30 else 20, TimeUnit.SECONDS)
@@ -151,6 +163,23 @@ class NetworkFactory(
             builder.retryOnConnectionFailure(false)
             return builder.build()
         }
+
+        /**
+         * Returns a derived [OkHttpClient] bound to [overrideMode] (IPv4-only or IPv6-only) when
+         * [base] uses [RedpotifyDns], with a fresh connection pool so stale opposite-family sockets
+         * are never reused.
+         */
+        fun withFamilyMode(base: OkHttpClient, overrideMode: FamilyMode?): OkHttpClient {
+            if (overrideMode == null) return base
+            val customDns = base.dns as? RedpotifyDns ?: return base
+            return base.newBuilder()
+                .dns(customDns.forFamily(overrideMode))
+                .connectionPool(ConnectionPool(4, 30, TimeUnit.SECONDS))
+                .build()
+        }
+
+        fun withIpFamily(base: OkHttpClient, family: IpFamily): OkHttpClient =
+            withFamilyMode(base, family.toFamilyMode())
     }
 
     private fun applyProxy(

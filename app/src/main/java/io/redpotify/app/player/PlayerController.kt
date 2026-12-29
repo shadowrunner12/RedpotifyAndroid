@@ -21,7 +21,13 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import io.redpotify.app.core.diagnostics.AttemptRecord
+import io.redpotify.app.core.diagnostics.DiagnosticStage
 import io.redpotify.app.core.diagnostics.PlaybackDiagnosticsLog
+import io.redpotify.app.core.diagnostics.PlaybackExtractionException
+import io.redpotify.app.core.diagnostics.PlaybackVerdict
+import io.redpotify.app.core.diagnostics.PlaybackVerdictClassifier
+import io.redpotify.app.core.network.IpFamily
 import io.redpotify.app.core.network.NetDiag
 import io.redpotify.app.core.network.NetworkFactory
 import io.redpotify.app.core.network.NetworkMonitor
@@ -71,6 +77,7 @@ data class PlayerUiState(
     val isBuffering: Boolean = false,
     val durationMs: Long = 0L,
     val errorMessage: String? = null,
+    val needsYouTubeSignIn: Boolean = false,
     val lyrics: LyricsData? = null,
     val lyricsLoading: Boolean = false,
     val sponsorSegments: List<SponsorSegment> = emptyList(),
@@ -741,10 +748,10 @@ class PlayerController(
                     }
                 }
 
-                // 3. Extract playable audio streams inside remaining 20s total budget
+                // 3. Extract playable audio streams inside remaining budget
                 val elapsedMs = System.currentTimeMillis() - overallStartMs
                 val remainingBudgetMs = (YouTubeAudioExtractor.DEFAULT_TOTAL_BUDGET_MS - elapsedMs)
-                    .coerceIn(4_000L, YouTubeAudioExtractor.DEFAULT_TOTAL_BUDGET_MS)
+                    .coerceIn(5_000L, YouTubeAudioExtractor.DEFAULT_TOTAL_BUDGET_MS)
                 val streamResult = withTimeoutOrNull(remainingBudgetMs + 500L) {
                     extractor.resolveAudioStreams(
                         videoId = videoId,
@@ -753,7 +760,28 @@ class PlayerController(
                     )
                 } ?: run {
                     extractor.cancelInFlight()
-                    Result.failure(IllegalStateException("Timed out extracting audio stream from YouTube (20s limit). Tap Retry."))
+                    val timeoutVerdict = PlaybackVerdictClassifier.classify(
+                        attempts = listOf(
+                            AttemptRecord(
+                                client = extractor.lastWorkingClient ?: "extractor",
+                                stage = DiagnosticStage.PLAYER,
+                                cookiesSent = false,
+                                timedOut = true,
+                                durationMs = remainingBudgetMs,
+                                ok = false,
+                                detail = "Extraction TIMEOUT (${remainingBudgetMs}ms)"
+                            )
+                        ),
+                        hasCookies = true
+                    )
+                    PlaybackDiagnosticsLog.log("VERDICT", timeoutVerdict.toLogLine())
+                    Result.failure(
+                        PlaybackExtractionException(
+                            verdictResult = timeoutVerdict,
+                            attempts = emptyList(),
+                            message = "${timeoutVerdict.persianMessage}\n[VERDICT=TIMEOUT] ${timeoutVerdict.reason}"
+                        )
+                    )
                 }
                 if (playGen.get() != myGen) return@launch
 
@@ -761,10 +789,13 @@ class PlayerController(
                     if (savedMatch != null && !savedMatch.isManualOverride) {
                         runCatching { repository.deleteAutoTrackMatch(track.id) }
                     }
+                    val extractionEx = err as? PlaybackExtractionException
+                    val requiresSignIn = extractionEx?.verdictResult?.requiresYouTubeSignIn ?: false
                     _uiState.update {
                         it.copy(
                             isLoading = false,
                             isBuffering = false,
+                            needsYouTubeSignIn = requiresSignIn,
                             errorMessage = err.message ?: "Failed to extract audio stream"
                         )
                     }
@@ -794,13 +825,23 @@ class PlayerController(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
+                val verdict = PlaybackVerdictClassifier.classify(
+                    attempts = emptyList(),
+                    hasCookies = true,
+                    uncaughtError = t
+                )
                 PlaybackDiagnosticsLog.logError("LOAD_ERR", t)
+                PlaybackDiagnosticsLog.log("VERDICT", verdict.toLogLine())
+                if (verdict.verdict == PlaybackVerdict.APP_BUG && !verdict.stackTrace.isNullOrBlank()) {
+                    PlaybackDiagnosticsLog.log("APP_BUG_TRACE", verdict.stackTrace.take(380))
+                }
                 if (playGen.get() == myGen) {
                     _uiState.update {
                         it.copy(
                             isLoading = false,
                             isBuffering = false,
-                            errorMessage = "Playback failed: ${t.message ?: t.javaClass.simpleName}"
+                            needsYouTubeSignIn = false,
+                            errorMessage = "${verdict.persianMessage}\n[VERDICT=${verdict.verdict.name}] ${verdict.reason}"
                         )
                     }
                 }
@@ -894,11 +935,29 @@ class PlayerController(
         }
 
         runCatching { exoPlayer.stop() }
+        val activeUrl = currentOpt?.url ?: details?.hlsUrl
+        val urlFam = activeUrl?.let { YouTubePlaybackHttp.extractUrlIpFamily(it) } ?: IpFamily.UNKNOWN
+        val host = activeUrl?.let { runCatching { Uri.parse(it).host.orEmpty() }.getOrDefault("") }.orEmpty()
+        val connFam = if (host.isNotBlank()) NetDiag.connectedFamilyFor(host) else IpFamily.UNKNOWN
+        val stallAttempt = AttemptRecord(
+            client = extractor.lastWorkingClient ?: "exoplayer",
+            stage = DiagnosticStage.PLAYBACK,
+            cookiesSent = false,
+            timedOut = true,
+            urlIpFamily = urlFam,
+            connectedFamily = connFam,
+            ok = false,
+            detail = "Buffering stall TIMEOUT" + (NetDiag.lastFailure?.let { " | $it" } ?: "")
+        )
+        PlaybackDiagnosticsLog.log("ATTEMPT", stallAttempt.toLogLine())
+        val verdict = PlaybackVerdictClassifier.classify(listOf(stallAttempt), hasCookies = true)
+        PlaybackDiagnosticsLog.log("VERDICT", verdict.toLogLine())
         _uiState.update {
             it.copy(
                 isLoading = false,
                 isBuffering = false,
-                errorMessage = "Stream connection timed out. Tap Retry." +
+                needsYouTubeSignIn = false,
+                errorMessage = "${verdict.persianMessage}\n[VERDICT=${verdict.verdict.name}] ${verdict.reason}" +
                     (NetDiag.lastFailure?.let { d -> "\n$d" } ?: "")
             )
         }
@@ -961,20 +1020,47 @@ class PlayerController(
             return
         }
 
-        // 3. Rotate IPv4/IPv6 family on network errors once
+        // 3. Rotate IPv4/IPv6 family on network errors once (off main thread)
         if (error.errorCode in 2000..2999 && rotatedFamilyForTrackId != track.id) {
             rotatedFamilyForTrackId = track.id
-            networkFactory.rotateAddressFamily()
-            loadAndPlayTrack(track, startPositionMs = resumePos, autoPlay = true, forceRefreshStream = true)
+            scope.launch {
+                withContext(Dispatchers.IO) { networkFactory.rotateAddressFamily() }
+                loadAndPlayTrack(track, startPositionMs = resumePos, autoPlay = true, forceRefreshStream = true)
+            }
             return
+        }
+
+        val activeUrl = currentOpt?.url ?: details?.hlsUrl
+        val urlFam = activeUrl?.let { YouTubePlaybackHttp.extractUrlIpFamily(it) } ?: IpFamily.UNKNOWN
+        val host = activeUrl?.let { runCatching { Uri.parse(it).host.orEmpty() }.getOrDefault("") }.orEmpty()
+        val connFam = if (host.isNotBlank()) NetDiag.connectedFamilyFor(host) else IpFamily.UNKNOWN
+        val rootCause = generateSequence<Throwable>(error) { it.cause }.lastOrNull() ?: error
+        val playAttempt = AttemptRecord(
+            client = extractor.lastWorkingClient ?: "exoplayer",
+            stage = DiagnosticStage.PLAYBACK,
+            cookiesSent = false,
+            httpCode = httpCode,
+            timedOut = error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                rootCause is java.net.SocketTimeoutException,
+            urlIpFamily = urlFam,
+            connectedFamily = connFam,
+            ok = false,
+            detail = "${error.errorCodeName}: ${error.message.orEmpty().take(100)}",
+            throwable = rootCause
+        )
+        PlaybackDiagnosticsLog.log("ATTEMPT", playAttempt.toLogLine())
+        val verdict = PlaybackVerdictClassifier.classify(listOf(playAttempt), hasCookies = true, uncaughtError = rootCause)
+        PlaybackDiagnosticsLog.log("VERDICT", verdict.toLogLine())
+        if (verdict.verdict == PlaybackVerdict.APP_BUG && !verdict.stackTrace.isNullOrBlank()) {
+            PlaybackDiagnosticsLog.log("APP_BUG_TRACE", verdict.stackTrace.take(380))
         }
 
         _uiState.update {
             it.copy(
                 isLoading = false,
                 isBuffering = false,
-                errorMessage = (error.localizedMessage ?: "Playback failed") +
-                    (httpCode?.let { c -> " (HTTP $c)" } ?: "") +
+                needsYouTubeSignIn = false,
+                errorMessage = "${verdict.persianMessage}\n[VERDICT=${verdict.verdict.name}] ${verdict.reason}" +
                     (NetDiag.lastFailure?.let { d -> "\n$d" } ?: "")
             )
         }

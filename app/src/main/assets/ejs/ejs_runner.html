@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<script>
+if (typeof structuredClone === "undefined") {
+  globalThis.structuredClone = function(v) { return JSON.parse(JSON.stringify(v)); };
+}
+</script>
+<script src="https://ejs.local/yt.solver.lib.min.js"></script>
+<script>
+(function() {
+  var mods = (globalThis.lib && globalThis.lib.lib) ? globalThis.lib.lib : {};
+  globalThis.require = function(name) {
+    if (mods[name]) return mods[name];
+    throw new Error("Unsupported EJS module: " + name);
+  };
+})();
+</script>
+<script src="https://ejs.local/yt.solver.core.min.js"></script>
+<script>
+window._ejsPreprocCache = Object.create(null);
+window._ejsReady = true;
+
+window.runEjsJob = async function(jobId) {
+  try {
+    var resp = await fetch("https://ejs.local/payload/" + encodeURIComponent(jobId), { cache: "no-store" });
+    if (!resp.ok) {
+      throw new Error("Payload fetch HTTP " + resp.status);
+    }
+    var job = await resp.json();
+    var solverFn = (typeof jsc === "function") ? jsc : (jsc && jsc.default);
+    if (typeof solverFn !== "function") {
+      throw new Error("yt-dlp/ejs solver entry point not loaded");
+    }
+    var cacheKey = job.cache_key || "";
+    var input;
+    if (cacheKey && window._ejsPreprocCache[cacheKey]) {
+      input = {
+        type: "preprocessed",
+        preprocessed_player: window._ejsPreprocCache[cacheKey],
+        requests: job.requests
+      };
+    } else if (job.type === "preprocessed" && job.preprocessed_player) {
+      if (cacheKey) {
+        window._ejsPreprocCache[cacheKey] = job.preprocessed_player;
+      }
+      input = {
+        type: "preprocessed",
+        preprocessed_player: job.preprocessed_player,
+        requests: job.requests
+      };
+    } else {
+      input = {
+        type: "player",
+        player: job.player,
+        requests: job.requests,
+        output_preprocessed: true
+      };
+    }
+
+    var out = solverFn(input);
+    if (out && out.preprocessed_player && cacheKey) {
+      window._ejsPreprocCache[cacheKey] = out.preprocessed_player;
+    }
+    if (!job.return_preprocessed && out && out.preprocessed_player) {
+      delete out.preprocessed_player;
+    }
+    if (window.EjsBridge) {
+      window.EjsBridge.onResult(jobId, JSON.stringify(out));
+    }
+  } catch (err) {
+    var msg = (err && err.stack) ? (err.message + "\n" + err.stack) : String(err);
+    if (window.EjsBridge) {
+      window.EjsBridge.onError(jobId, msg);
+    }
+  }
+};
+
+window.clearEjsCache = function() {
+  window._ejsPreprocCache = Object.create(null);
+};
+
+if (window.EjsBridge) {
+  window.EjsBridge.onReady();
+}
+</script>
+</head>
+<body></body>
+</html>

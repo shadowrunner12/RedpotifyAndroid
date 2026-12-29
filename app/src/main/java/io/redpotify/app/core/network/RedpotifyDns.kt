@@ -13,27 +13,88 @@ import okhttp3.Request
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.net.URLDecoder
 import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
+enum class IpFamily(val label: String) {
+    IPV4("IPv4"),
+    IPV6("IPv6"),
+    UNKNOWN("unknown");
+
+    fun oppositeFamilyMode(): FamilyMode? = when (this) {
+        IPV4 -> FamilyMode.IPV6_ONLY
+        IPV6 -> FamilyMode.IPV4_ONLY
+        UNKNOWN -> null
+    }
+
+    fun toFamilyMode(): FamilyMode? = when (this) {
+        IPV4 -> FamilyMode.IPV4_ONLY
+        IPV6 -> FamilyMode.IPV6_ONLY
+        UNKNOWN -> null
+    }
+}
+
 object NetDiag {
     private val resolved = ConcurrentHashMap<String, String>()
+    private val connectedFamilies = ConcurrentHashMap<String, IpFamily>()
 
     @Volatile
     var lastFailure: String? = null
 
     fun noteResolved(host: String, source: String, addresses: List<InetAddress>) {
-        resolved[host] = "$source ${addresses.take(2).joinToString { it.hostAddress.orEmpty() }}"
+        val lower = host.lowercase()
+        resolved[lower] = "$source ${addresses.take(2).joinToString { it.hostAddress.orEmpty() }}"
+        val first = addresses.firstOrNull()
+        if (first != null && !connectedFamilies.containsKey(lower)) {
+            connectedFamilies[lower] = addressToFamily(first)
+        }
     }
 
-    fun resolvedFor(host: String): String = resolved[host] ?: "?"
+    fun noteConnected(host: String, address: InetAddress?) {
+        if (address == null) return
+        connectedFamilies[host.lowercase()] = addressToFamily(address)
+    }
+
+    fun noteConnectedFamily(host: String, family: IpFamily) {
+        if (family != IpFamily.UNKNOWN) {
+            connectedFamilies[host.lowercase()] = family
+        }
+    }
+
+    fun connectedFamilyFor(host: String): IpFamily =
+        connectedFamilies[host.lowercase()] ?: IpFamily.UNKNOWN
+
+    fun resolvedFor(host: String): String = resolved[host.lowercase()] ?: "?"
 
     fun snapshot(): Map<String, String> = resolved.toMap()
 
     fun clear() {
         resolved.clear()
+        connectedFamilies.clear()
         lastFailure = null
+    }
+
+    fun addressToFamily(address: InetAddress?): IpFamily = when (address) {
+        is Inet4Address -> IpFamily.IPV4
+        is Inet6Address -> IpFamily.IPV6
+        else -> IpFamily.UNKNOWN
+    }
+
+    private val IPV4_REGEX = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
+
+    fun detectIpFamily(rawIp: String?): IpFamily {
+        if (rawIp.isNullOrBlank()) return IpFamily.UNKNOWN
+        val decoded = runCatching { URLDecoder.decode(rawIp.trim(), "UTF-8") }
+            .getOrDefault(rawIp.trim())
+            .removePrefix("[")
+            .removeSuffix("]")
+        return when {
+            decoded.contains(":") -> IpFamily.IPV6
+            IPV4_REGEX.matches(decoded) -> IpFamily.IPV4
+            else -> IpFamily.UNKNOWN
+        }
     }
 }
 
@@ -51,7 +112,9 @@ enum class FamilyMode(val label: String) {
  *    RFC-1918, CGNAT `100.64.0.0/10`, loopback) and falls back to DoH on any host.
  * 3. For `*.googlevideo.com` (when FakeDNS is inactive), queries domain-based DoH first so
  *    V2Ray split-routing tunnels the DNS lookup and returns foreign edge nodes.
- * 4. Supports IPv4-only -> IPv6-only -> Auto address-family rotation.
+ * 4. Supports per-host IP family pinning (matching `ip=` in googlevideo URLs) and per-request
+ *    address-family overrides (`forFamily`) for opposite-family player retry without mutating
+ *    global user DNS preferences.
  */
 class RedpotifyDns(
     private val systemDns: Dns = Dns.SYSTEM,
@@ -77,9 +140,43 @@ class RedpotifyDns(
         cache.clear()
     }
 
-    private fun List<InetAddress>.byMode(): List<InetAddress> = when (mode) {
+    private data class HostPin(val mode: FamilyMode, val expiresAtMs: Long)
+    private val pinnedHostFamilies = ConcurrentHashMap<String, HostPin>()
+
+    /**
+     * Pins a media host (e.g. `rr3---sn-xxx.googlevideo.com`) to match the IP family encoded in
+     * the stream/HLS URL's `ip=` parameter so ExoPlayer and probes avoid IP family mismatch 403s.
+     */
+    fun pinHostFamily(host: String, family: IpFamily, ttlMs: Long = HOST_PIN_TTL_MS) {
+        val m = family.toFamilyMode() ?: return
+        pinnedHostFamilies[host.lowercase()] = HostPin(m, System.currentTimeMillis() + ttlMs)
+    }
+
+    fun pinnedModeFor(host: String): FamilyMode? {
+        val lower = host.lowercase()
+        val pin = pinnedHostFamilies[lower] ?: return null
+        if (pin.expiresAtMs <= System.currentTimeMillis()) {
+            pinnedHostFamilies.remove(lower)
+            return null
+        }
+        return pin.mode
+    }
+
+    /** Returns a lightweight [Dns] delegating to this resolver with a fixed [overrideMode]. */
+    fun forFamily(overrideMode: FamilyMode): Dns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> =
+            lookupWithFamily(hostname, overrideMode)
+    }
+
+    private fun List<InetAddress>.byMode(effectiveMode: FamilyMode): List<InetAddress> = when (effectiveMode) {
         FamilyMode.IPV4_ONLY -> filterIsInstance<Inet4Address>().ifEmpty { this }
         FamilyMode.IPV6_ONLY -> filterIsInstance<Inet6Address>().ifEmpty { this }
+        FamilyMode.AUTO -> sortedBy { if (it is Inet4Address) 0 else 1 }
+    }
+
+    private fun List<InetAddress>.strictForMode(effectiveMode: FamilyMode): List<InetAddress> = when (effectiveMode) {
+        FamilyMode.IPV4_ONLY -> filterIsInstance<Inet4Address>()
+        FamilyMode.IPV6_ONLY -> filterIsInstance<Inet6Address>()
         FamilyMode.AUTO -> sortedBy { if (it is Inet4Address) 0 else 1 }
     }
 
@@ -92,13 +189,13 @@ class RedpotifyDns(
             val raw = runCatching { systemDns.lookup(hostname) }.getOrElse { emptyList() }
             val fake = raw.filter { isFakeDns(it) }
             if (fake.isNotEmpty()) {
-                return fake.distinct().byMode()
+                return fake.distinct().byMode(mode)
             }
             val clean = raw.filterNot { isPoisonedOrPrivate(it) }
             val fallbacks = BOOTSTRAP_IPS[hostname.lowercase()].orEmpty().mapNotNull { ip ->
                 runCatching { InetAddress.getByName(ip) }.getOrNull()
             }
-            val combined = (clean + fallbacks).distinct().byMode()
+            val combined = (clean + fallbacks).distinct().byMode(mode)
             if (combined.isEmpty()) throw UnknownHostException(hostname)
             return combined
         }
@@ -113,8 +210,14 @@ class RedpotifyDns(
             .build()
     }
 
-    override fun lookup(hostname: String): List<InetAddress> {
+    override fun lookup(hostname: String): List<InetAddress> =
+        lookupWithFamily(hostname, pinnedModeFor(hostname))
+
+    fun lookupWithFamily(hostname: String, overrideMode: FamilyMode?): List<InetAddress> {
         val lowerHost = hostname.lowercase()
+        val effectiveMode = overrideMode ?: mode
+        val strictOverride = overrideMode != null && overrideMode != FamilyMode.AUTO
+
         // Never block explicit localhost (manual proxy / MockWebServer in tests)
         if (lowerHost == "localhost" || lowerHost == "127.0.0.1" || lowerHost == "::1") {
             return systemDns.lookup(hostname)
@@ -123,49 +226,68 @@ class RedpotifyDns(
         val isGoogleVideo = lowerHost == "googlevideo.com" || lowerHost.endsWith(".googlevideo.com")
         val rawSystem = runCatching { systemDns.lookup(hostname) }.getOrElse { emptyList() }
 
-        // 1. Preserve FakeDNS untouched
+        // 1. Preserve FakeDNS untouched (unless an explicit opposite-family override requires real A/AAAA via DoH)
         val fakeIps = rawSystem.filter { isFakeDns(it) }
         if (fakeIps.isNotEmpty()) {
-            val filtered = fakeIps.distinct().byMode()
-            NetDiag.noteResolved(lowerHost, "${mode.label}/fakedns", filtered)
-            return filtered
+            val strictFake = fakeIps.distinct().strictForMode(effectiveMode)
+            if (!strictOverride || strictFake.isNotEmpty()) {
+                val filtered = fakeIps.distinct().byMode(effectiveMode)
+                NetDiag.noteResolved(lowerHost, "${effectiveMode.label}/fakedns", filtered)
+                return filtered
+            }
         }
 
         // 2. Strip poisoned / private / bogon IPs (e.g. Iran 10.10.34.x)
         val cleanSystem = rawSystem.filterNot { isPoisonedOrPrivate(it) }.distinct()
 
-        // 3. For *.googlevideo.com prefer DoH first when FakeDNS is inactive
-        val shouldUseDohFirst = isGoogleVideo && (dohFetcher != null || systemDns === Dns.SYSTEM)
+        // 3. For *.googlevideo.com (or explicit family override when system lacks that family) query DoH first
+        val systemHasDesiredFamily = cleanSystem.strictForMode(effectiveMode).isNotEmpty()
+        val canUseDoh = dohFetcher != null || systemDns === Dns.SYSTEM
+        val shouldUseDohFirst = canUseDoh && (isGoogleVideo || (strictOverride && !systemHasDesiredFamily))
         if (shouldUseDohFirst) {
-            val remote = resolveOverHttps(lowerHost)
+            val remote = resolveOverHttps(lowerHost, effectiveMode, allowOtherFamilyFallback = !strictOverride)
             if (remote.isNotEmpty()) {
-                val filtered = remote.distinct().byMode()
-                NetDiag.noteResolved(lowerHost, "${mode.label}/doh", filtered)
+                val filtered = remote.distinct().byMode(effectiveMode)
+                NetDiag.noteResolved(lowerHost, "${effectiveMode.label}/doh", filtered)
                 return filtered
             }
         }
 
         if (cleanSystem.isNotEmpty()) {
-            val filtered = cleanSystem.byMode()
-            NetDiag.noteResolved(lowerHost, "${mode.label}/system", filtered)
-            return filtered
+            val strictSys = cleanSystem.strictForMode(effectiveMode)
+            if (!strictOverride || strictSys.isNotEmpty()) {
+                val filtered = if (strictSys.isNotEmpty()) strictSys else cleanSystem.byMode(effectiveMode)
+                NetDiag.noteResolved(lowerHost, "${effectiveMode.label}/system", filtered)
+                return filtered
+            }
         }
 
         // 4. System DNS failed or returned only poisoned IPs: fall back to DoH for ANY host
-        val remoteFallback = if (dohFetcher != null || systemDns === Dns.SYSTEM) {
-            resolveOverHttps(lowerHost)
+        val remoteFallback = if (canUseDoh) {
+            resolveOverHttps(lowerHost, effectiveMode, allowOtherFamilyFallback = true)
         } else {
             emptyList()
         }
-        val all = remoteFallback.distinct().byMode()
-        if (all.isEmpty()) throw UnknownHostException(hostname)
-        NetDiag.noteResolved(lowerHost, "${mode.label}/doh", all)
+        val all = remoteFallback.distinct().byMode(effectiveMode)
+        if (all.isEmpty()) {
+            if (cleanSystem.isNotEmpty()) {
+                val fallback = cleanSystem.byMode(effectiveMode)
+                NetDiag.noteResolved(lowerHost, "${effectiveMode.label}/system", fallback)
+                return fallback
+            }
+            throw UnknownHostException(hostname)
+        }
+        NetDiag.noteResolved(lowerHost, "${effectiveMode.label}/doh", all)
         return all
     }
 
-    private fun resolveOverHttps(host: String): List<InetAddress> {
+    private fun resolveOverHttps(
+        host: String,
+        effectiveMode: FamilyMode,
+        allowOtherFamilyFallback: Boolean
+    ): List<InetAddress> {
         val now = System.currentTimeMillis()
-        val wantV6 = mode == FamilyMode.IPV6_ONLY
+        val wantV6 = effectiveMode == FamilyMode.IPV6_ONLY
         val key = if (wantV6) "$host#6" else "$host#4"
         cache[key]?.takeIf { it.expiresAtMs > now }?.let { return it.addresses }
 
@@ -177,6 +299,7 @@ class RedpotifyDns(
                 cache[key] = Entry(primary, now + CACHE_MS)
                 return primary
             }
+            if (!allowOtherFamilyFallback) return emptyList()
             val secondary = runCatching { custom(host, !wantV6) }.getOrNull().orEmpty()
                 .filterNot { isPoisonedOrPrivate(it) }
             if (secondary.isNotEmpty()) {
@@ -194,6 +317,7 @@ class RedpotifyDns(
                 return found
             }
         }
+        if (!allowOtherFamilyFallback) return emptyList()
         for (endpoint in ENDPOINTS) {
             val found = runCatching { queryDoh(endpoint, host, !wantV6) }.getOrNull().orEmpty()
                 .filterNot { isPoisonedOrPrivate(it) }
@@ -229,10 +353,14 @@ class RedpotifyDns(
         }
     }
 
-    fun clear() = cache.clear()
+    fun clear() {
+        cache.clear()
+        pinnedHostFamilies.clear()
+    }
 
     companion object {
         private const val CACHE_MS = 5 * 60 * 1000L
+        private const val HOST_PIN_TTL_MS = 10 * 60 * 1000L
 
         private val ENDPOINTS = listOf(
             "https://dns.google/resolve",

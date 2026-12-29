@@ -2,6 +2,9 @@
 
 All notable changes to Redpotify for Android are documented here.
 
+## [1.1.9] - 2026-12-29
+- Fix false sign-in prompts from anonymous/NewPipe bot checks, replace hand-written cipher parser with yt-dlp/ejs 0.9.0 in isolated WebView, prioritize web_safari with 10s HLS probe timeout and TIMEOUT labels, match stream/HLS IPv4/IPv6 family with opposite-family player retry, and add structured failure verdicts + Test playback button in Diagnostics.
+
 ## [1.1.8] - 2026-12-28
 - Solve /n/ challenge in HLS manifest URLs, avoid TCL cipher re-fetch loop with MAIN fallback, log zero-stream InnerTube responses (tv_downgraded visibility), and move OkHttp resetConnections off main thread.
 

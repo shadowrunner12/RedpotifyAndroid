@@ -188,7 +188,7 @@ fun MiniPlayerBar(
     val solidSurface = lerp(Color(0xFF1A1A20), accent, 0.44f)
     val progress = if (state.durationMs > 0L) (posMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f) else 0f
     var dragAccum by remember { mutableFloatStateOf(0f) }
-    val needsYtAuth = YouTubeAuthHelper.isSignInRequiredError(state.errorMessage)
+    val needsYtAuth = state.needsYouTubeSignIn
     val barShape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp, bottomStart = 0.dp, bottomEnd = 0.dp)
 
     Surface(
@@ -531,9 +531,9 @@ fun FullPlayerOverlay(
                     }
                 }
 
-                // Actionable Error Card (includes instant YouTube Sign-In CTA when bot-check hits!)
+                // Actionable Error Card (shows YouTube Sign-In CTA only when verdict requires sign-in)
                 state.errorMessage?.let { err ->
-                    val needsYtAuth = YouTubeAuthHelper.isSignInRequiredError(err)
+                    val needsYtAuth = state.needsYouTubeSignIn
                     Surface(
                         color = Color(0xFF2B1215),
                         shape = RoundedCornerShape(12.dp),

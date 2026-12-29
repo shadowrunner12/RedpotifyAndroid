@@ -23,10 +23,12 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Error
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -52,12 +54,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.redpotify.app.AppContainer
 import io.redpotify.app.R
 import io.redpotify.app.core.diagnostics.PlaybackDiagnosticsLog
+import io.redpotify.app.core.diagnostics.PlaybackTestReport
 import io.redpotify.app.core.network.DiagnosticReport
+import io.redpotify.app.data.youtube.YouTubeAudioExtractor
 import io.redpotify.app.ui.theme.RedpotifyCrimson
 import kotlinx.coroutines.launch
 
@@ -70,7 +75,9 @@ fun DiagnosticsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var report by remember { mutableStateOf<DiagnosticReport?>(null) }
+    var playbackTestReport by remember { mutableStateOf<PlaybackTestReport?>(null) }
     var running by remember { mutableStateOf(false) }
+    var testingPlayback by remember { mutableStateOf(false) }
     var crashReport by remember { mutableStateOf(PlaybackDiagnosticsLog.getLastCrash()) }
     var logLines by remember { mutableStateOf(PlaybackDiagnosticsLog.getEntriesNewestFirst()) }
 
@@ -88,7 +95,34 @@ fun DiagnosticsScreen(
         }
     }
 
+    fun runPlaybackTest() {
+        if (testingPlayback) return
+        scope.launch {
+            testingPlayback = true
+            val videoId = container.playerController.uiState.value.matchedVideoId
+                ?.takeIf { it.length == 11 }
+                ?: YouTubeAudioExtractor.DEFAULT_DIAGNOSTIC_VIDEO_ID
+            val netStatus = runCatching { container.networkMonitor.readCurrentStatus() }.getOrNull()
+            playbackTestReport = runCatching {
+                container.audioExtractor.runPlaybackDiagnosticTest(
+                    videoId = videoId,
+                    dnsModeLabel = container.networkFactory.dns.mode.label,
+                    vpnActive = netStatus?.isVpnActive == true
+                )
+            }.onFailure { err ->
+                PlaybackDiagnosticsLog.logError("TEST_PLAYBACK_ERR", err)
+                Toast.makeText(context, "Playback test error: ${err.message}", Toast.LENGTH_LONG).show()
+            }.getOrNull()
+            refreshLogs()
+            testingPlayback = false
+        }
+    }
+
     fun buildFullReport(): String = buildString {
+        playbackTestReport?.let {
+            appendLine(it.toShareableText())
+            appendLine()
+        }
         report?.let {
             appendLine(it.toShareableText())
             appendLine()
@@ -122,7 +156,7 @@ fun DiagnosticsScreen(
                     }
                 },
                 actions = {
-                    IconButton(onClick = { runTests() }, enabled = !running) {
+                    IconButton(onClick = { runTests() }, enabled = !running && !testingPlayback) {
                         Icon(Icons.Rounded.Refresh, contentDescription = "Re-run")
                     }
                 }
@@ -142,41 +176,56 @@ fun DiagnosticsScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Button(
-                        onClick = { runTests() },
-                        enabled = !running,
+                        onClick = { runPlaybackTest() },
+                        enabled = !testingPlayback,
+                        colors = ButtonDefaults.buttonColors(containerColor = RedpotifyCrimson, contentColor = Color.White),
                         modifier = Modifier.weight(1f)
                     ) {
-                        if (running) {
+                        if (testingPlayback) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(16.dp),
                                 strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.onPrimary
+                                color = Color.White
                             )
+                            Spacer(Modifier.size(8.dp))
+                            Text("Testing clients…")
+                        } else {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.size(6.dp))
+                            Text("Test playback")
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = { runTests() },
+                        enabled = !running && !testingPlayback
+                    ) {
+                        if (running) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                         } else {
                             Text(stringResource(R.string.run_diagnostics))
                         }
                     }
+                }
+            }
+
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     OutlinedButton(
                         onClick = {
                             val nextLabel = container.networkFactory.rotateAddressFamily()
                             Toast.makeText(context, "DNS: $nextLabel", Toast.LENGTH_SHORT).show()
                             runTests()
                         },
-                        enabled = !running
+                        enabled = !running && !testingPlayback,
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Icon(Icons.Rounded.SwapHoriz, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.SwapHoriz, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.size(6.dp))
                         Text(container.networkFactory.dns.mode.label)
                     }
-                }
-            }
-
-            // Copy & Share full redacted diagnostics + playback + crash log
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
                     OutlinedButton(
                         onClick = {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -190,12 +239,99 @@ fun DiagnosticsScreen(
                         Text(stringResource(R.string.copy_report))
                     }
                     OutlinedButton(
-                        onClick = { shareText(buildFullReport()) },
-                        modifier = Modifier.weight(1f)
+                        onClick = { shareText(buildFullReport()) }
                     ) {
                         Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.size(6.dp))
-                        Text("Share")
+                    }
+                }
+            }
+
+            // Playback Diagnostic Test Report (all clients + first media bytes + VERDICT)
+            playbackTestReport?.let { testRep ->
+                item {
+                    Card(
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (testRep.anySucceeded) {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.errorContainer
+                            }
+                        )
+                    ) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            val headerText = if (testRep.anySucceeded) {
+                                "PLAYBACK TEST: PASS (${testRep.clientSummaries.count { it.ok }}/${testRep.clientSummaries.size} clients)"
+                            } else {
+                                "VERDICT: ${testRep.verdict?.verdict?.name ?: "UNKNOWN"}"
+                            }
+                            Text(
+                                text = headerText,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Video: ${testRep.videoId} • Cookies: ${testRep.cookiesConfigured} • ytcfg logged_in: ${testRep.ytcfgLoggedIn ?: "?"}",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            testRep.verdict?.let { v ->
+                                Text(
+                                    text = v.persianMessage,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = v.reason,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                                if (!v.stackTrace.isNullOrBlank()) {
+                                    Text(
+                                        text = v.stackTrace.take(800),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                items(testRep.clientSummaries) { summary ->
+                    Card(
+                        shape = RoundedCornerShape(12.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (summary.ok) Icons.Rounded.CheckCircle else Icons.Rounded.Error,
+                                contentDescription = null,
+                                tint = if (summary.ok) Color(0xFF81C784) else RedpotifyCrimson
+                            )
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "${summary.client} • HTTP ${summary.httpLabel} • ${summary.durationMs}ms",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    text = "URL IP: ${summary.urlIpFamily.label} -> Conn: ${summary.connectedFamily.label} • Bytes: ${summary.bytesRead}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = summary.detail,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -325,7 +461,7 @@ fun DiagnosticsScreen(
             if (logLines.isEmpty()) {
                 item {
                     Text(
-                        "No playback events logged yet. Try playing a track, then return here to inspect or share the log.",
+                        "No playback events logged yet. Tap 'Test playback' above or play a track, then return here to inspect or copy the report.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -337,7 +473,7 @@ fun DiagnosticsScreen(
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.5.sp,
                         lineHeight = 14.sp,
-                        color = if (line.contains("[CRASH]") || line.contains("ERR")) {
+                        color = if (line.contains("[CRASH]") || line.contains("ERR") || line.contains("[VERDICT]")) {
                             RedpotifyCrimson
                         } else {
                             MaterialTheme.colorScheme.onSurfaceVariant
