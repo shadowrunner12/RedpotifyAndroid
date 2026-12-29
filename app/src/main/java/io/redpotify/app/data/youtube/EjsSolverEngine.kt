@@ -104,6 +104,10 @@ class WebViewEjsEngine(
         }
     }
 
+    internal fun evictWarmKey(cacheKey: String) {
+        warmPreprocKeys.remove(cacheKey)
+    }
+
     override fun clearCache() {
         warmPreprocKeys.clear()
         runOnMain {
@@ -148,6 +152,11 @@ class WebViewEjsEngine(
                     }
                 }
                 wv.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: WebResourceRequest?
+                    ): Boolean = true
+
                     override fun shouldInterceptRequest(
                         view: WebView?,
                         request: WebResourceRequest?

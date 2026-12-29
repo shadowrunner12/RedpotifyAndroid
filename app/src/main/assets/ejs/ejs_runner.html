@@ -6,6 +6,49 @@
 if (typeof structuredClone === "undefined") {
   globalThis.structuredClone = function(v) { return JSON.parse(JSON.stringify(v)); };
 }
+// Sandbox yt-dlp/ejs Function("_result", preprocessedPlayer) calls so yt-dlp/ejs setup.ts
+// (`globalThis.location = new URL("https://www.youtube.com/watch?v=yt-dlp-wins")`,
+//  `globalThis.window.location = globalThis.location`) writes to an isolated sandbox object
+// and NEVER touches Chromium's real window.location (which would otherwise reload runner.html
+// and wipe window._ejsPreprocCache after the first solve).
+(function() {
+  var RealFunction = globalThis.Function;
+  function defineOwn(obj, prop, val) {
+    Object.defineProperty(obj, prop, {
+      value: val,
+      writable: true,
+      configurable: true,
+      enumerable: true
+    });
+  }
+  globalThis.Function = function() {
+    if (arguments.length === 2 && arguments[0] === "_result" && typeof arguments[1] === "string") {
+      var body = arguments[1];
+      var compiled = RealFunction(
+        "_result", "globalThis", "window", "self", "location", "document", "XMLHttpRequest", "navigator",
+        body
+      );
+      return function(resultObj) {
+        var fakeLoc = new URL("https://www.youtube.com/watch?v=yt-dlp-wins");
+        var fakeDoc = Object.create(null);
+        var fakeXhr = { prototype: {} };
+        var fakeNav = Object.create(null);
+        var sandbox = Object.create(globalThis);
+        // Must use Object.defineProperty so own properties shadow Window accessors without invoking setters
+        defineOwn(sandbox, "globalThis", sandbox);
+        defineOwn(sandbox, "window", sandbox);
+        defineOwn(sandbox, "self", sandbox);
+        defineOwn(sandbox, "location", fakeLoc);
+        defineOwn(sandbox, "document", fakeDoc);
+        defineOwn(sandbox, "XMLHttpRequest", fakeXhr);
+        defineOwn(sandbox, "navigator", fakeNav);
+        return compiled.call(sandbox, resultObj, sandbox, sandbox, sandbox, fakeLoc, fakeDoc, fakeXhr, fakeNav);
+      };
+    }
+    return RealFunction.apply(this, arguments);
+  };
+  globalThis.Function.prototype = RealFunction.prototype;
+})();
 </script>
 <script src="https://ejs.local/yt.solver.lib.min.js"></script>
 <script>
@@ -50,13 +93,19 @@ window.runEjsJob = async function(jobId) {
         preprocessed_player: job.preprocessed_player,
         requests: job.requests
       };
-    } else {
+    } else if (job.type === "player" && typeof job.player === "string" && job.player.length > 0) {
       input = {
         type: "player",
         player: job.player,
         requests: job.requests,
         output_preprocessed: true
       };
+    } else {
+      // Never pass undefined player to meriyah.parse; tell Kotlin to resend preprocessed/raw player
+      if (window.EjsBridge) {
+        window.EjsBridge.onResult(jobId, JSON.stringify({ type: "cache_miss", cache_key: cacheKey }));
+      }
+      return;
     }
 
     var out = solverFn(input);

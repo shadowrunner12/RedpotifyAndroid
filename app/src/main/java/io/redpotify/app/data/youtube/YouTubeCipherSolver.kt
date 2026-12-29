@@ -277,52 +277,72 @@ class YouTubeCipherSolver(
         )
 
         val solveStartMs = System.currentTimeMillis()
-        val hasWarm = jsEngine.hasCachedPreprocessed(cacheKey)
-        val diskPreproc = if (!hasWarm) info.preprocessedPlayer ?: readPreprocessedFromDisk(variant, info.hash) else null
-        val wantReturnPreproc = !hasWarm && diskPreproc == null
+        var hasWarm = jsEngine.hasCachedPreprocessed(cacheKey)
+        var parsed: EjsParsedOutput? = null
 
-        val requestPayload = buildEjsJobJson(
-            cacheKey = cacheKey,
-            hasWarmInEngine = hasWarm,
-            preprocessedPlayer = diskPreproc,
-            rawPlayerJs = if (!hasWarm && diskPreproc == null) info.playerJs else null,
-            returnPreprocessed = wantReturnPreproc,
-            sigs = missingSigs,
-            ns = missingNs
-        )
+        for (attempt in 0..1) {
+            val diskPreproc = if (!hasWarm) info.preprocessedPlayer ?: readPreprocessedFromDisk(variant, info.hash) else null
+            val wantReturnPreproc = !hasWarm && diskPreproc == null
 
-        val rawOutput = try {
-            jsEngine.executeJob(requestPayload, timeoutMs = 15_000L)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            val err = "${t.javaClass.simpleName}: ${t.message.orEmpty().take(180)}"
-            PlaybackDiagnosticsLog.log(
-                "CIPHER_ERR",
-                "EJS solve failed variant=${variant.cachePrefix} hash=${info.hash}: $err",
-                client = clientLabel.ifBlank { variant.cachePrefix },
-                durationMs = System.currentTimeMillis() - solveStartMs
+            val requestPayload = buildEjsJobJson(
+                cacheKey = cacheKey,
+                hasWarmInEngine = hasWarm,
+                preprocessedPlayer = diskPreproc,
+                rawPlayerJs = if (!hasWarm && diskPreproc == null) info.playerJs else null,
+                returnPreprocessed = wantReturnPreproc,
+                sigs = missingSigs,
+                ns = missingNs
             )
-            return Triple(resolvedSigs, resolvedNs, err)
+
+            val rawOutput = try {
+                jsEngine.executeJob(requestPayload, timeoutMs = 15_000L)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                val err = "${t.javaClass.simpleName}: ${t.message.orEmpty().take(180)}"
+                PlaybackDiagnosticsLog.log(
+                    "CIPHER_ERR",
+                    "EJS solve failed variant=${variant.cachePrefix} hash=${info.hash}: $err",
+                    client = clientLabel.ifBlank { variant.cachePrefix },
+                    durationMs = System.currentTimeMillis() - solveStartMs
+                )
+                return Triple(resolvedSigs, resolvedNs, err)
+            }
+
+            val candidate = parseEjsOutput(rawOutput)
+            if (candidate.cacheMiss && hasWarm && attempt == 0) {
+                if (jsEngine is WebViewEjsEngine) {
+                    jsEngine.evictWarmKey(cacheKey)
+                }
+                hasWarm = false
+                PlaybackDiagnosticsLog.log(
+                    "CIPHER_EJS_RELOAD",
+                    "Warm cache miss for $cacheKey; resending preprocessed/raw player",
+                    client = clientLabel.ifBlank { variant.cachePrefix }
+                )
+                continue
+            }
+            parsed = candidate
+            break
         }
 
-        val parsed = parseEjsOutput(rawOutput)
-        if (parsed.topError != null) {
+        val finalParsed = parsed ?: EjsParsedOutput(topError = "EJS returned no result")
+        if (finalParsed.topError != null) {
             PlaybackDiagnosticsLog.log(
                 "CIPHER_ERR",
-                "EJS output error variant=${variant.cachePrefix} hash=${info.hash}: ${parsed.topError.take(180)}",
+                "EJS output error variant=${variant.cachePrefix} hash=${info.hash}: ${finalParsed.topError.take(180)}",
                 client = clientLabel.ifBlank { variant.cachePrefix },
                 durationMs = System.currentTimeMillis() - solveStartMs
             )
-            return Triple(resolvedSigs, resolvedNs, parsed.topError)
+            return Triple(resolvedSigs, resolvedNs, finalParsed.topError)
         }
 
         if (jsEngine is WebViewEjsEngine) {
             jsEngine.markPreprocessedWarm(cacheKey)
         }
-        if (!parsed.preprocessedPlayer.isNullOrBlank()) {
-            playerCache[variant] = info.copy(preprocessedPlayer = parsed.preprocessedPlayer)
-            writePreprocessedToDisk(variant, info.hash, parsed.preprocessedPlayer)
+        if (!finalParsed.preprocessedPlayer.isNullOrBlank()) {
+            playerCache[variant] = info.copy(preprocessedPlayer = finalParsed.preprocessedPlayer)
+            writePreprocessedToDisk(variant, info.hash, finalParsed.preprocessedPlayer)
         }
 
         val requestOrder = buildList {
@@ -331,7 +351,7 @@ class YouTubeCipherSolver(
         }
         var firstRespError: String? = null
         requestOrder.forEachIndexed { idx, reqType ->
-            val resp = parsed.responses.getOrNull(idx)
+            val resp = finalParsed.responses.getOrNull(idx)
             if (resp == null) {
                 firstRespError = firstRespError ?: "Missing EJS response for $reqType"
             } else if (resp.error != null) {
@@ -373,7 +393,8 @@ class YouTubeCipherSolver(
     internal data class EjsParsedOutput(
         val responses: List<EjsResponseEntry> = emptyList(),
         val preprocessedPlayer: String? = null,
-        val topError: String? = null
+        val topError: String? = null,
+        val cacheMiss: Boolean = false
     )
 
     internal fun buildEjsJobJson(
@@ -421,6 +442,9 @@ class YouTubeCipherSolver(
         val root = runCatching { json.parseToJsonElement(rawOutput) as? JsonObject }.getOrNull()
             ?: return EjsParsedOutput(topError = "Malformed EJS JSON output")
         val type = root["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        if (type == "cache_miss") {
+            return EjsParsedOutput(cacheMiss = true)
+        }
         if (type == "error") {
             return EjsParsedOutput(topError = root["error"]?.jsonPrimitive?.contentOrNull ?: "Unknown EJS error")
         }

@@ -164,14 +164,20 @@ class NetworkFactory(
             return builder.build()
         }
 
+        fun unwrapRedpotifyDns(dns: okhttp3.Dns): RedpotifyDns? = when (dns) {
+            is RedpotifyDns -> dns
+            is FamilyOverrideDns -> dns.delegate
+            else -> null
+        }
+
         /**
          * Returns a derived [OkHttpClient] bound to [overrideMode] (IPv4-only or IPv6-only) when
-         * [base] uses [RedpotifyDns], with a fresh connection pool so stale opposite-family sockets
-         * are never reused.
+         * [base] uses [RedpotifyDns] (including nested [FamilyOverrideDns]), with a fresh
+         * connection pool so stale opposite-family sockets are never reused.
          */
         fun withFamilyMode(base: OkHttpClient, overrideMode: FamilyMode?): OkHttpClient {
             if (overrideMode == null) return base
-            val customDns = base.dns as? RedpotifyDns ?: return base
+            val customDns = unwrapRedpotifyDns(base.dns) ?: return base
             return base.newBuilder()
                 .dns(customDns.forFamily(overrideMode))
                 .connectionPool(ConnectionPool(4, 30, TimeUnit.SECONDS))

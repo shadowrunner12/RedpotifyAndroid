@@ -478,4 +478,116 @@ class PlaybackVerdictAndDiagnosticsTest {
         assertTrue(text.contains("[PASS] web_safari"))
         assertTrue(text.contains("[FAIL] newpipe"))
     }
+
+    // -------------------------------------------------------------------------
+    // 6. v1.1.10 regressions: EJS warm cache_miss recovery, nested DNS unwrap, verdict priority
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `YouTubeCipherSolver recovers automatically when warm EJS engine reports cache_miss`() = runBlocking {
+        val cacheDir = File(tempCacheDir, "cipher_cache").apply { mkdirs() }
+        val dummyBaseJs = "var _yt_player={};signatureTimestamp:20802001;" + "a".repeat(110_000)
+        File(cacheDir, "player_tcl_e03ac44d.js").writeText(dummyBaseJs)
+        File(cacheDir, "current_hash_tcl.txt").writeText("e03ac44d\n${System.currentTimeMillis()}")
+        File(cacheDir, "ejs_preproc_tcl_e03ac44d.js").writeText("p".repeat(60_000))
+
+        val seenTypes = mutableListOf<String>()
+        val fakeEngine = object : EjsJsEngine {
+            private var warm = true
+            override fun hasCachedPreprocessed(cacheKey: String): Boolean = warm
+            override suspend fun executeJob(payloadJson: String, timeoutMs: Long): String {
+                val job = Json.parseToJsonElement(payloadJson) as JsonObject
+                val t = job["type"]!!.jsonPrimitive.content
+                seenTypes.add(t)
+                if (t == "warm") {
+                    warm = false
+                    return """{"type":"cache_miss","cache_key":"tcl_e03ac44d"}"""
+                }
+                return """{"type":"result","responses":[{"type":"result","data":{"RAW_N":"SOLVED_N"}},{"type":"result","data":{"RAW_S":"SOLVED_S"}}]}"""
+            }
+            override fun clearCache() { warm = false }
+        }
+
+        val solver = YouTubeCipherSolver(
+            clientProvider = { OkHttpClient.Builder().build() },
+            cacheRootDir = tempCacheDir,
+            engineOverride = fakeEngine
+        )
+        val fmt = buildJsonObject {
+            put("itag", 251)
+            put("mimeType", "audio/webm")
+            put("signatureCipher", "s=RAW_S&sp=sig&url=https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%3Fn%3DRAW_N")
+        }
+        val batch = solver.resolveFormatUrlsDetailed(
+            formats = listOf(fmt),
+            variant = PlayerJsVariant.TCL,
+            preferredPlayerId = "e03ac44d",
+            clientLabel = "tv_downgraded"
+        )
+        assertEquals(null, batch.error)
+        assertEquals(listOf("warm", "preprocessed"), seenTypes)
+        assertTrue(batch.urls.first().orEmpty().contains("sig=SOLVED_S"))
+        assertTrue(batch.urls.first().orEmpty().contains("n=SOLVED_N"))
+    }
+
+    @Test
+    fun `NetworkFactory withIpFamily unwraps FamilyOverrideDns so IPv4 URL does not connect over IPv6`() {
+        val v4 = InetAddress.getByName("142.251.154.4")
+        val v6 = InetAddress.getByName("2a00:1450:4001:800::200e")
+        val dns = RedpotifyDns(
+            systemDns = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(v4)
+            },
+            dohFetcher = { _, ipv6 -> if (ipv6) listOf(v6) else listOf(v4) }
+        )
+        val base = OkHttpClient.Builder().dns(dns).build()
+        val v6Client = io.redpotify.app.core.network.NetworkFactory.withFamilyMode(base, FamilyMode.IPV6_ONLY)
+        val v4Overridden = io.redpotify.app.core.network.NetworkFactory.withIpFamily(v6Client, IpFamily.IPV4)
+        assertTrue(v6Client.dns.lookup("rr1---sn-test.googlevideo.com").first() is Inet6Address)
+        assertTrue(v4Overridden.dns.lookup("rr1---sn-test.googlevideo.com").first() is Inet4Address)
+    }
+
+    @Test
+    fun `classify returns CIPHER_TOKEN rather than IP_MISMATCH when primary cipher failed and retry mismatched`() {
+        val attempts = listOf(
+            AttemptRecord(
+                client = "tv_downgraded",
+                stage = DiagnosticStage.CIPHER,
+                cookiesSent = true,
+                ok = false,
+                detail = "EJS solve failed"
+            ),
+            AttemptRecord(
+                client = "web_safari",
+                stage = DiagnosticStage.CIPHER,
+                cookiesSent = true,
+                loggedIn = true,
+                ok = false,
+                detail = "HLS /n/ solve failed"
+            ),
+            AttemptRecord(
+                client = "web_safari",
+                stage = DiagnosticStage.PROBE,
+                cookiesSent = true,
+                loggedIn = true,
+                httpCode = 403,
+                urlIpFamily = IpFamily.IPV4,
+                connectedFamily = IpFamily.IPV4,
+                ok = false
+            ),
+            AttemptRecord(
+                client = "web_safari[IPv6 only]",
+                stage = DiagnosticStage.PROBE,
+                cookiesSent = true,
+                loggedIn = true,
+                httpCode = 403,
+                urlIpFamily = IpFamily.IPV4,
+                connectedFamily = IpFamily.IPV6,
+                ok = false
+            )
+        )
+        val verdict = PlaybackVerdictClassifier.classify(attempts, hasCookies = true, ytcfgLoggedIn = true)
+        assertEquals(PlaybackVerdict.CIPHER_TOKEN, verdict.verdict)
+        assertFalse(verdict.requiresYouTubeSignIn)
+    }
 }

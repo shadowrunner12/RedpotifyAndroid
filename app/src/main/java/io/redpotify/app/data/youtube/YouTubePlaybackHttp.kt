@@ -133,7 +133,7 @@ object YouTubePlaybackHttp {
         val parsed = url.toHttpUrlOrNull() ?: return IpFamily.UNKNOWN
         val family = NetDiag.detectIpFamily(extractIpParam(parsed))
         if (family != IpFamily.UNKNOWN) {
-            (base.dns as? RedpotifyDns)?.pinHostFamily(parsed.host, family)
+            NetworkFactory.unwrapRedpotifyDns(base.dns)?.pinHostFamily(parsed.host, family)
         }
         return family
     }
@@ -189,7 +189,7 @@ object YouTubePlaybackHttp {
         rangeParameterEnabled: Boolean,
         rnParameterEnabled: Boolean
     ): OkHttpClient {
-        val redpotifyDns = base.dns as? RedpotifyDns
+        val redpotifyDns = NetworkFactory.unwrapRedpotifyDns(base.dns)
         return base.newBuilder()
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(12, TimeUnit.SECONDS)

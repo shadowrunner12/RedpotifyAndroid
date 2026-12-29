@@ -104,6 +104,14 @@ enum class FamilyMode(val label: String) {
     AUTO("IPv4 first")
 }
 
+class FamilyOverrideDns(
+    val delegate: RedpotifyDns,
+    val overrideMode: FamilyMode
+) : Dns {
+    override fun lookup(hostname: String): List<InetAddress> =
+        delegate.lookupWithFamily(hostname, overrideMode)
+}
+
 /**
  * Iran/VPN-resilient DNS resolver ported from RedTube's GoogleVideoDns and applied across
  * Spotify, YouTube/googlevideo, LRCLIB, SponsorBlock, Coil images, and GitHub Releases:
@@ -163,10 +171,7 @@ class RedpotifyDns(
     }
 
     /** Returns a lightweight [Dns] delegating to this resolver with a fixed [overrideMode]. */
-    fun forFamily(overrideMode: FamilyMode): Dns = object : Dns {
-        override fun lookup(hostname: String): List<InetAddress> =
-            lookupWithFamily(hostname, overrideMode)
-    }
+    fun forFamily(overrideMode: FamilyMode): Dns = FamilyOverrideDns(this, overrideMode)
 
     private fun List<InetAddress>.byMode(effectiveMode: FamilyMode): List<InetAddress> = when (effectiveMode) {
         FamilyMode.IPV4_ONLY -> filterIsInstance<Inet4Address>().ifEmpty { this }

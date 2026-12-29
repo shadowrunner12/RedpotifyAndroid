@@ -269,9 +269,14 @@ object PlaybackVerdictClassifier {
         }
 
         // 3. IP_MISMATCH — media probe/playback 403 or connect failure with mismatched URL vs connected IP family
+        // Ignore synthetic mismatches from secondary opposite-family retries ([IPv6 only]/[IPv4 only]) if cipher failed
+        val hasPrimaryCipherFailure = attempts.any { a ->
+            !a.ok && a.stage == DiagnosticStage.CIPHER && !a.client.contains("[")
+        }
         val mismatch = attempts.firstOrNull { a ->
             !a.ok &&
                 (a.stage == DiagnosticStage.PROBE || a.stage == DiagnosticStage.PLAYBACK) &&
+                (!hasPrimaryCipherFailure || !a.client.contains("[")) &&
                 a.urlIpFamily != IpFamily.UNKNOWN &&
                 a.connectedFamily != IpFamily.UNKNOWN &&
                 a.urlIpFamily != a.connectedFamily &&

@@ -1663,14 +1663,17 @@ class YouTubeAudioExtractor(
             )
         }
 
-        // Decide whether to retry `/player` over the opposite IP family
+        // Decide whether to retry `/player` over the opposite IP family (never when cipher itself failed)
         val probe = lastProbe
-        val is403OrUnreachable = probe != null && !probe.ok && (
+        val cipherFailedThisAttempt = attemptRecords.any {
+            it.client == clientTag && it.stage == DiagnosticStage.CIPHER && !it.ok
+        }
+        val is403OrUnreachable = !cipherFailedThisAttempt && probe != null && !probe.ok && (
             probe.httpCode == 403 ||
                 probe.throwable is IOException ||
                 (probe.urlIpFamily != IpFamily.UNKNOWN && probe.connectedFamily != IpFamily.UNKNOWN && probe.urlIpFamily != probe.connectedFamily)
             )
-        val canSwitchFamily = familyOverride == null && baseClient.dns is RedpotifyDns
+        val canSwitchFamily = familyOverride == null && NetworkFactory.unwrapRedpotifyDns(baseClient.dns) != null
         val primaryFamily = probe?.urlIpFamily?.takeIf { it != IpFamily.UNKNOWN }
             ?: probe?.connectedFamily?.takeIf { it != IpFamily.UNKNOWN }
             ?: playerConnFam.takeIf { it != IpFamily.UNKNOWN }

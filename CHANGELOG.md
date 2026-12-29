@@ -2,6 +2,9 @@
 
 All notable changes to Redpotify for Android are documented here.
 
+## [1.1.10] - 2026-12-29
+- Sandbox yt-dlp/ejs Function(_result, code) with Object.defineProperty so setup.ts location assignment cannot reload EJS WebView and wipe warm cache, add cache_miss auto-recovery, unwrap nested FamilyOverrideDns, and skip opposite-family retry on cipher failure.
+
 ## [1.1.9] - 2026-12-29
 - Fix false sign-in prompts from anonymous/NewPipe bot checks, replace hand-written cipher parser with yt-dlp/ejs 0.9.0 in isolated WebView, prioritize web_safari with 10s HLS probe timeout and TIMEOUT labels, match stream/HLS IPv4/IPv6 family with opposite-family player retry, and add structured failure verdicts + Test playback button in Diagnostics.
 
