@@ -49,7 +49,7 @@ class WebViewEjsEngine(
 
     companion object {
         private const val LOCAL_HOST = "ejs.local"
-        private const val RUNNER_URL = "https://$LOCAL_HOST/runner.html"
+        private const val RUNNER_URL = "https://$LOCAL_HOST/watch?v=yt-dlp-wins"
         private const val JS_BRIDGE = "EjsBridge"
         private const val INIT_TIMEOUT_MS = 8_000L
     }
@@ -167,7 +167,7 @@ class WebViewEjsEngine(
                         }
                         val path = uri.path.orEmpty()
                         return when {
-                            path == "/runner.html" -> assetResponse("ejs/ejs_runner.html", "text/html")
+                            path == "/runner.html" || path == "/watch" -> assetResponse("ejs/ejs_runner.html", "text/html")
                             path == "/yt.solver.lib.min.js" -> assetResponse("ejs/yt.solver.lib.min.js", "application/javascript")
                             path == "/yt.solver.core.min.js" -> assetResponse("ejs/yt.solver.core.min.js", "application/javascript")
                             path.startsWith("/payload/") -> {

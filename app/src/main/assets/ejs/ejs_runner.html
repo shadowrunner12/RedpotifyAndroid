@@ -6,44 +6,18 @@
 if (typeof structuredClone === "undefined") {
   globalThis.structuredClone = function(v) { return JSON.parse(JSON.stringify(v)); };
 }
-// Sandbox yt-dlp/ejs Function("_result", preprocessedPlayer) calls so yt-dlp/ejs setup.ts
-// (`globalThis.location = new URL("https://www.youtube.com/watch?v=yt-dlp-wins")`,
-//  `globalThis.window.location = globalThis.location`) writes to an isolated sandbox object
-// and NEVER touches Chromium's real window.location (which would otherwise reload runner.html
-// and wipe window._ejsPreprocCache after the first solve).
+// Neutralize only the two setup.ts location assignments inside yt-dlp/ejs Function("_result", code)
+// so preprocessed players execute directly on Chromium's real Window (zero WebIDL Illegal invocation
+// on getters like globalThis.trustedTypes) without triggering a WebView page reload that wipes
+// window._ejsPreprocCache.
 (function() {
   var RealFunction = globalThis.Function;
-  function defineOwn(obj, prop, val) {
-    Object.defineProperty(obj, prop, {
-      value: val,
-      writable: true,
-      configurable: true,
-      enumerable: true
-    });
-  }
   globalThis.Function = function() {
     if (arguments.length === 2 && arguments[0] === "_result" && typeof arguments[1] === "string") {
-      var body = arguments[1];
-      var compiled = RealFunction(
-        "_result", "globalThis", "window", "self", "location", "document", "XMLHttpRequest", "navigator",
-        body
-      );
-      return function(resultObj) {
-        var fakeLoc = new URL("https://www.youtube.com/watch?v=yt-dlp-wins");
-        var fakeDoc = Object.create(null);
-        var fakeXhr = { prototype: {} };
-        var fakeNav = Object.create(null);
-        var sandbox = Object.create(globalThis);
-        // Must use Object.defineProperty so own properties shadow Window accessors without invoking setters
-        defineOwn(sandbox, "globalThis", sandbox);
-        defineOwn(sandbox, "window", sandbox);
-        defineOwn(sandbox, "self", sandbox);
-        defineOwn(sandbox, "location", fakeLoc);
-        defineOwn(sandbox, "document", fakeDoc);
-        defineOwn(sandbox, "XMLHttpRequest", fakeXhr);
-        defineOwn(sandbox, "navigator", fakeNav);
-        return compiled.call(sandbox, resultObj, sandbox, sandbox, sandbox, fakeLoc, fakeDoc, fakeXhr, fakeNav);
-      };
+      var safeBody = arguments[1]
+        .replace(/globalThis\.location\s*=\s*new\s+URL\([^)]*\)\s*;/g, "/* loc ok */")
+        .replace(/globalThis\.window\.location\s*=\s*globalThis\.location\s*;/g, "/* win.loc ok */");
+      return RealFunction("_result", safeBody);
     }
     return RealFunction.apply(this, arguments);
   };
@@ -101,7 +75,6 @@ window.runEjsJob = async function(jobId) {
         output_preprocessed: true
       };
     } else {
-      // Never pass undefined player to meriyah.parse; tell Kotlin to resend preprocessed/raw player
       if (window.EjsBridge) {
         window.EjsBridge.onResult(jobId, JSON.stringify({ type: "cache_miss", cache_key: cacheKey }));
       }

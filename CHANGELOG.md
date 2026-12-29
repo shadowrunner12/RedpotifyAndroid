@@ -2,6 +2,9 @@
 
 All notable changes to Redpotify for Android are documented here.
 
+## [1.1.11] - 2026-12-29
+- Fix TypeError: Illegal invocation on Chromium globalThis.trustedTypes by executing yt-dlp/ejs directly on Window with only setup.ts location assignments neutralized, and add real Chromium WebView instrumented regression test.
+
 ## [1.1.10] - 2026-12-29
 - Sandbox yt-dlp/ejs Function(_result, code) with Object.defineProperty so setup.ts location assignment cannot reload EJS WebView and wipe warm cache, add cache_miss auto-recovery, unwrap nested FamilyOverrideDns, and skip opposite-family retry on cipher failure.
 
